@@ -4,7 +4,6 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { readSqliteConfigFromEnv } from '../../state/sqlite-config.js';
 import { SqliteStateStore } from '../../state/sqlite-store.js';
-import { SqliteMigrationRunner } from '../../state/sqlite-migration-runner.js';
 import { ProjectAdapter } from '../../adapters/project-adapter.js';
 import { assertValidQualityGates } from '../../quality/quality-gate-config.js';
 
@@ -40,13 +39,25 @@ function versionAtLeast(raw: string | null, major: number, minor = 0): boolean {
 
 export { parseVersionParts, versionAtLeast };
 
-/** Count *.sql migration files under a directory (0 when the dir is missing). */
-function countSqlFiles(dir: string): number {
-  try {
-    return readdirSync(dir).filter((name) => name.endsWith('.sql')).length;
-  } catch {
-    return 0;
-  }
+// Both src/cli/commands and dist/cli/commands are three levels below the package.
+const bridgeRoot = resolve(import.meta.dirname, '../../..');
+
+function sqlFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.sql'))
+    .map(entry => entry.name)
+    .sort();
+}
+
+/** Installed packages ship the migrations without a second source tree. */
+export function inspectMigrationAssets(packageRoot: string) {
+  const source = sqlFiles(join(packageRoot, 'src/state/migrations/sqlite'));
+  const built = sqlFiles(join(packageRoot, 'dist/state/migrations/sqlite'));
+  const expected = source.length || 15;
+  const complete = built.length === expected && built.every((name, i) =>
+    source.length ? name === source[i] : name.startsWith(String(i + 1).padStart(3, '0') + '_'));
+  return { count: built.length, expected, complete };
 }
 
 const CODEX_MIN_MAJOR = 0;
@@ -83,13 +94,14 @@ export function inspectBridgeRepositoryIdentity(root: string): BridgeRepositoryI
 export const doctorCommand = new Command('doctor')
   .description('只读检查 Node.js、node:sqlite、Git、Pi、Codex、项目配置与质量门、dist 完整性')
   .option('--project <path>', '目标项目路径，默认当前目录')
-  .action(async (options: { project?: string }) => {
+  .option('--db <path>', 'SQLite 状态库路径，优先于 BRAINCTL_SQLITE_PATH')
+  .action(async (options: { project?: string; db?: string }) => {
     const projectRoot = resolve(options.project || process.cwd());
     console.log('═'.repeat(50));
     console.log('  brainctl doctor — 环境检查（只读）');
     console.log('═'.repeat(50));
 
-    const bridgeIdentity = inspectBridgeRepositoryIdentity(process.cwd());
+    const bridgeIdentity = inspectBridgeRepositoryIdentity(bridgeRoot);
     if (bridgeIdentity.ok) {
       console.log('  ✓ Bridge repository: bridge-orchestrator');
     } else {
@@ -108,14 +120,13 @@ export const doctorCommand = new Command('doctor')
       console.log(`  ✗ node:sqlite: 不可用 — ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    for (const command of ['git', 'pi', 'codex']) {
-      const value = commandVersion(command);
+    const piVersion = commandVersion('pi');
+    const codexVersion = commandVersion('codex');
+    for (const [command, value] of [['git', commandVersion('git')], ['pi', piVersion], ['codex', codexVersion]]) {
       console.log(`  ${value ? '✓' : '✗'} ${command}: ${value || '未在 PATH 中找到'}`);
     }
 
     // ── Version thresholds (CONFIG.md) ──
-    const piVersion = commandVersion('pi');
-    const codexVersion = commandVersion('codex');
     if (piVersion) {
       // The verified version is a policy value (default 0.82.1 per CONFIG.md);
       // deviation is a loud warning, not a hard refusal (the runtime probe decides).
@@ -199,33 +210,24 @@ export const doctorCommand = new Command('doctor')
       }
     }
 
-    // ── dist completeness: tsc does not copy .sql migrations ──
-    const srcSqlDir = resolve(projectRoot, 'src', 'state', 'migrations', 'sqlite');
-    const distSqlDir = resolve(projectRoot, 'dist', 'state', 'migrations', 'sqlite');
-    const srcCount = countSqlFiles(srcSqlDir);
-    const distCount = countSqlFiles(distSqlDir);
-    if (srcCount === 0) {
-      console.log('  ○ dist completeness: 未在仓库内找到 src/state/migrations/sqlite（可能不是仓库根）。');
-    } else if (distCount === srcCount) {
-      console.log(`  ✓ dist .sql migrations: ${distCount}/${srcCount}（dist/state/migrations/sqlite 完整）`);
+    const assets = inspectMigrationAssets(bridgeRoot);
+    if (assets.complete) {
+      console.log(`  ✓ dist .sql migrations: ${assets.count}/${assets.expected}（dist/state/migrations/sqlite 完整）`);
     } else {
-      console.log(`  ✗ dist .sql migrations: ${distCount}/${srcCount}（tsc 不复制 .sql，请重新执行 npm run build 的 postbuild 复制步骤）`);
+      console.log(`  ✗ dist .sql migrations: ${assets.count}/${assets.expected}（请重新安装 Bridge 或在源码仓库执行 npm run build）`);
     }
 
-    const sqliteConfig = readSqliteConfigFromEnv();
+    const sqliteConfig = readSqliteConfigFromEnv(projectRoot, options.db);
     console.log(`  ✓ SQLite path: ${sqliteConfig.path}`);
     console.log(`    database exists: ${existsSync(sqliteConfig.path) ? 'yes' : 'no'}`);
     if (existsSync(sqliteConfig.path)) {
       try {
-        const store = SqliteStateStore.create(sqliteConfig.path);
-        const runner = new SqliteMigrationRunner(sqliteConfig, store.getDatabase());
-        const plan = runner.getPlan();
+        const plan = SqliteStateStore.inspectMigrations(sqliteConfig);
         console.log(`    migrations: ${plan.applied.length} applied, ${plan.pending.length} pending`);
-        await store.close();
       } catch (err) {
         console.log(`  ○ SQLite status unavailable — ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     console.log('═'.repeat(50));
-    if (major < 24 || major >= 25) process.exitCode = 1;
+    if (!nodeRangeOk || !assets.complete) process.exitCode = 1;
   });

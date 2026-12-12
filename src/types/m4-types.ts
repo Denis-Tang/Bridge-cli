@@ -7,6 +7,9 @@
 export type ApprovalGate = 'G1' | 'G2' | 'G3';
 
 export type DecisionType =
+  | 'review_retry'
+  | 'privacy_override'
+  | 'product_decision'
   | 'run_budget'
   | 'high_risk_task'
   | 'real_project_auth'

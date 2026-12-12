@@ -171,7 +171,7 @@ function printAllowedPathsNotice(config: Record<string, unknown>): void {
 
 export const initCommand = new Command('init')
   .description('初始化目标项目接入配置（默认 dry-run；只有 --apply 才写入）')
-  .requiredOption('--project <path>', '目标项目路径')
+  .option('--project <path>', '目标项目路径，默认当前目录', '.')
   .option('--apply', '创建 .brainctl/project.json')
   .option('--update', '与 --apply 联用，字段级合并更新已有配置，保留用户自定义')
   .action((options: { project: string; apply?: boolean; update?: boolean }) => {

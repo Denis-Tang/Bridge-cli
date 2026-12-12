@@ -119,16 +119,14 @@
 
 ### 7.1 输入一致性
 
-- **源码位置**: `tests/core/06-token-efficient-mode.test.ts` (BENCH-03)
-- **规则**: Sequential 和 Orchestrated 两种模式必须使用相同的任务输入、fake Provider 延迟配置和验收条件。
-- **审计验证**: 检查 `BENCH-03` 是否为两种模式创建完全相同的 task specs。
+用 `npm run bench` 单独执行 `tests/core/06-token-efficient-mode.test.ts` 的 `06-BENCH`。固定 8 个任务、模型延迟（模拟 Pi 100 ms、模拟 Codex 30 ms）和验收条件，每组运行三轮。每轮轮换顺序，让每组各有一次先运行、居中运行和最后运行。
 
-### 7.2 调用结构与时延证据
+### 7.2 调用结构与耗时
 
-- `BENCH-01`/`BENCH-02` 各运行三轮 fake/disposable 调度，记录 Pi/Codex 调用数和 wall time。
-- `BENCH-03` 使用相同 DAG、任务规格和验收条件直接比较 `default + maxParallel=1` 与 `token-efficient + rolling concurrency`：Pi 任务调用数必须相同，token-efficient 的 Codex 调用结构必须更少，wall time 必须更低。
-- `BENCH-04` 只校验一个显式 `synthetic=true` 的调用结构计算器；它不得输出或断言 Provider Token 节省百分比。
-- 这些测试证明调度结构，不证明真实模型的 Token、质量或金额降幅。
+- 单并发 `default` 与四并发 `default` 都应执行 8 次任务审查和 1 次最终审查。比较这两组可观察并发对调度耗时的影响。
+- 四并发 `token-efficient` 在该低风险任务集上保留 1 次最终审查，检查 8 条跳过任务审查的事件。三组均应调用模拟 Pi 8 次。
+- 逐轮检查所有任务已合并、阶段完成、审查覆盖完整和目标分支的八个文件内容。暂停、异常或任一断言失败均会使测试失败。
+- 输出三轮的耗时和模拟调用数中位数。耗时包括实际 Git 与 SQLite 操作，受主机负载影响，不作为通过阈值。单并发组仍有调度器，真实顺序基准另见[实验协议](REAL-PROVIDER-AB-PROTOCOL.md)。
 
 ### 7.3 Fake 限制声明
 
@@ -143,14 +141,14 @@
 | 一次 Planning | `src/cli/commands/submit.ts` | M4 governance path |
 | Stage 聚合 Review | `src/core/stage-integration.ts`、`src/core/stage-review.ts` | 最终 integrated-tree Review |
 | 高风险升级 | `src/core/review-granularity.ts`、`src/core/post-worker-handler.ts` | task Review 决策 |
-| TaskPacket 上限 | `src/core/stage-scheduler.ts` | `taskPacketMaxContextFiles/Chars` |
+| TaskPacket 上限 | `src/core/attempt-prompt.ts` | `taskPacketMaxContextFiles/Chars` |
 | Retry 上限 | `src/core/stage-scheduler.ts`、`src/core/retry-policy.ts` | `maxReworkCount` |
-| Resume 增量约束 | `src/core/stage-scheduler.ts`、`src/core/post-worker-handler.ts` | shared post-worker path |
+| Resume 增量约束 | `src/core/resume-evidence.ts`、`src/core/post-worker-handler.ts` | shared post-worker path |
 | Cache Key | `src/core/review-cache.ts` | `computeReviewCacheKey` |
 | Cache TTL/LRU | `src/core/review-cache.ts` | `DEFAULT_CACHE_CONFIG` |
 | Token 分类 | `src/core/token-telemetry.ts` | Ledger 接口 |
-| 单 Ledger 不变量 | `src/core/stage-scheduler.ts`、`src/core/post-worker-handler.ts` | Pi/task Review logical calls |
-| Fake 调用结构测试 | `tests/core/06-token-efficient-mode.test.ts` | BENCH-01..04 |
+| 单 Ledger 不变量 | `src/core/pi-invocation.ts`、`src/core/post-worker-handler.ts` | Pi/task Review logical calls |
+| Fake 调用结构测试 | `tests/core/06-token-efficient-mode.test.ts` | 06-BENCH |
 | Execution Mode | `src/core/execution-mode.ts` | `resolveExecutionMode` |
 
 ---

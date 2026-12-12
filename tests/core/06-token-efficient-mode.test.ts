@@ -4,71 +4,19 @@
 
 import { describe, it, expect } from 'vitest';
 import {
-  setupBenchmark, teardownBenchmark, runSequentialBaseline, runOrchestratedBaseline,
-  CORRECT_DAG, CONFLICT_DAG, STRESS_DAG,
-  type BenchmarkContext,
+  setupBenchmark, teardownBenchmark, runSchedulingBaseline, CORRECT_DAG, CONFLICT_DAG,
 } from '../helpers/benchmark-fixtures.js';
 import { extractCodexReviewTaskId, formatReworkCodexReviewMarker } from '../../src/adapters/codex-process-runner.js';
 import { selectExecutionMode, resolveExecutionMode } from '../../src/core/execution-mode.js';
 import { shouldDoTaskLevelReview } from '../../src/core/review-granularity.js';
-import { ReviewResultCache, computeReviewCacheKey, ReviewCacheKey } from '../../src/core/review-cache.js';
+import { ReviewResultCache, computeReviewCacheKey } from '../../src/core/review-cache.js';
 import type { StructuredTaskSpec, StructuredPlan } from '../../src/types/m2-types.js';
 
 // ══════════════════════════════════════════════════════════════
-// MODE-01..04: Core token-efficient mode behavior
+// Review policy, rejection and conflicts
 // ══════════════════════════════════════════════════════════════
 
 describe('06-MODE — Token-Efficient Core', () => {
-  it('MODE-01: token-efficient low-risk tasks skip per-task Codex review', { timeout: 60000 }, async () => {
-    // Use token-efficient mode with CORRECT_DAG (all low risk)
-    const ctx = await setupBenchmark(CORRECT_DAG, 4, 'mode01', {
-      piDelayMs: 100,
-      codexDelayMs: 30,
-      executionMode: 'token-efficient',
-    });
-    try {
-      // Override the scheduler's mode — inject token-efficient
-      // We test via a new benchmark with explicit mode
-      await ctx.scheduler.startRun(ctx.runId);
-
-      const tasks = await ctx.store.listTasks(ctx.runId);
-      const codexReviewCalls = ctx.codexRunner.calls;
-
-      console.log(`[MODE-01] Tasks: ${tasks.length}, Codex review calls: ${codexReviewCalls}`);
-
-      expect(codexReviewCalls).toBe(1);
-    } finally {
-      await teardownBenchmark(ctx);
-    }
-  });
-
-  it('MODE-02: token-efficient mode skips per-task review, runs stage review', { timeout: 60000 }, async () => {
-    // This test verifies that with token-efficient mode explicitly set,
-    // per-task reviews are skipped and stage review runs once.
-    const ctx = await setupBenchmark(CORRECT_DAG, 4, 'mode02', {
-      piDelayMs: 100,
-      codexDelayMs: 30,
-      executionMode: 'token-efficient',
-    });
-    try {
-      await ctx.scheduler.startRun(ctx.runId);
-
-      const events = await ctx.store.listEvents(ctx.runId);
-      const skippedEvents = events.filter(e => e.eventType === 'review_skipped_token_efficient');
-      const stageReviewEvents = events.filter(e => e.eventType === 'stage_review_started' || e.eventType === 'stage_review_completed');
-
-      console.log(`[MODE-02] review_skipped events: ${skippedEvents.length}`);
-      console.log(`[MODE-02] stage_review events: ${stageReviewEvents.length}`);
-      console.log(`[MODE-02] Codex review calls: ${ctx.codexRunner.calls}`);
-
-      expect(skippedEvents.length).toBe(CORRECT_DAG.length);
-      expect(stageReviewEvents.length).toBe(2);
-      expect(ctx.codexRunner.calls).toBe(1);
-    } finally {
-      await teardownBenchmark(ctx);
-    }
-  });
-
   it('MODE-03: high-risk tasks still get per-task Codex review', { timeout: 30000 }, async () => {
     // Verify review-granularity module — high risk always triggers per-task review
     const spec: StructuredTaskSpec = {
@@ -140,37 +88,6 @@ describe('06-MODE — Token-Efficient Core', () => {
       await teardownBenchmark(ctx);
     }
   });
-});
-
-// ══════════════════════════════════════════════════════════════
-// MODE-05..08: Resume, retry, and comparison
-// ══════════════════════════════════════════════════════════════
-
-describe('06-MODE — Resume & Retry', () => {
-  it('MODE-05: token-efficient mode + correct DAG integrates all tasks', { timeout: 60000 }, async () => {
-    const ctx = await setupBenchmark(CORRECT_DAG, 4, 'mode05', {
-      piDelayMs: 100,
-      codexDelayMs: 30,
-      executionMode: 'token-efficient',
-    });
-    try {
-      await ctx.scheduler.startRun(ctx.runId);
-
-      const run = await ctx.store.getRun(ctx.runId);
-      const tasks = await ctx.store.listTasks(ctx.runId);
-      const mergedTasks = tasks.filter(t => t.status === 'merged');
-
-      console.log(`[MODE-05] Run: ${run?.status}, Merged: ${mergedTasks.length}/${tasks.length}`);
-      console.log(`[MODE-05] Pi calls: ${ctx.piRunner.calls}, Codex calls: ${ctx.codexRunner.calls}`);
-
-      // In default mode, all tasks should merge (CORRECT_DAG has no conflicts)
-      expect(mergedTasks.length, 'all tasks should merge in correct DAG').toBe(CORRECT_DAG.length);
-      expect(ctx.codexRunner.calls).toBe(1);
-    } finally {
-      await teardownBenchmark(ctx);
-    }
-  });
-
   it('MODE-06: conflict DAG pauses stage correctly', { timeout: 60000 }, async () => {
     const ctx = await setupBenchmark(CONFLICT_DAG, 4, 'mode06', {
       piDelayMs: 100,
@@ -331,87 +248,56 @@ describe('06-CACHE — Review Cache', () => {
 });
 
 // ══════════════════════════════════════════════════════════════
-// BENCH-01..04: A/B comparison benchmark
+// Synthetic comparison isolates parallelism from review aggregation.
 // ══════════════════════════════════════════════════════════════
 
-describe('06-BENCH — A/B Token Comparison', () => {
-  it('BENCH-01: run sequential baseline 3 iterations with 8-task DAG', { timeout: 180000 }, async () => {
-    const results: Array<{ piCalls: number; codexCalls: number; wallMs: number }> = [];
-    for (let i = 0; i < 3; i++) {
-      const seq = await runSequentialBaseline(CORRECT_DAG);
-      results.push({ piCalls: seq.piCalls, codexCalls: seq.codexCalls, wallMs: seq.wallMs });
-      await teardownBenchmark(seq.ctx);
-      await new Promise(r => setTimeout(r, 200));
+describe('06-BENCH — Synthetic scheduling structure', () => {
+  it('compares three rounds of the same eight tasks with identical fake provider delays', { timeout: 300_000 }, async () => {
+    const delays = { piDelayMs: 100, codexDelayMs: 30 };
+    const scenarios = [
+      { maxParallel: 1, executionMode: 'default' },
+      { maxParallel: 4, executionMode: 'default' },
+      { maxParallel: 4, executionMode: 'token-efficient' },
+    ] as const;
+    type Sample = { wallMs: number; piCalls: number; codexCalls: number };
+    const samples = scenarios.map(() => [] as Sample[]);
+    expect(CORRECT_DAG).toHaveLength(8);
+
+    // Rotate the order so each scenario runs first, second and last once.
+    for (let round = 0; round < 3; round++) {
+      for (let slot = 0; slot < scenarios.length; slot++) {
+        const index = (round + slot) % scenarios.length;
+        const scenario = scenarios[index];
+        const { ctx, ...sample } = await runSchedulingBaseline(CORRECT_DAG, { ...scenario, ...delays });
+        try {
+          const aggregated = scenario.executionMode === 'token-efficient';
+          const events = await ctx.store.listEvents(ctx.runId);
+          const count = (type: string) => events.filter(e => e.eventType === type).length;
+          expect(count('stage_review_started')).toBe(1);
+          expect(count('stage_review_completed')).toBe(1);
+          expect(count('review_skipped_token_efficient')).toBe(aggregated ? CORRECT_DAG.length : 0);
+          expect(sample.piCalls).toBe(CORRECT_DAG.length);
+          // Both policies require one final review of the integrated tree.
+          expect(sample.codexCalls).toBe(aggregated ? 1 : CORRECT_DAG.length + 1);
+          samples[index].push(sample);
+        } finally {
+          await teardownBenchmark(ctx);
+        }
+      }
     }
 
-    console.log('[BENCH-01] Sequential baseline (3 iterations):');
-    for (const r of results) {
-      console.log(`  Pi=${r.piCalls}, Codex=${r.codexCalls}, Wall=${r.wallMs}ms`);
-    }
-
-    const codexMedian = results.map(r => r.codexCalls).sort((a, b) => a - b)[1];
-    console.log(`  Codex calls median: ${codexMedian}`);
-
-    // Sequential baseline should have 8 per-task reviews for 8-task DAG
-    expect(results.length).toBe(3);
-    expect(codexMedian).toBeGreaterThan(0);
-  });
-
-  it('BENCH-02: run orchestrated baseline 3 iterations with 8-task DAG', { timeout: 180000 }, async () => {
-    const results: Array<{ piCalls: number; codexCalls: number; wallMs: number }> = [];
-    for (let i = 0; i < 3; i++) {
-      const orch = await runOrchestratedBaseline(CORRECT_DAG, 4, 100, 30);
-      results.push({ piCalls: orch.piCalls, codexCalls: orch.codexCalls, wallMs: orch.wallMs });
-      await teardownBenchmark(orch.ctx);
-      await new Promise(r => setTimeout(r, 200));
-    }
-
-    console.log('[BENCH-02] Orchestrated baseline (3 iterations):');
-    for (const r of results) {
-      console.log(`  Pi=${r.piCalls}, Codex=${r.codexCalls}, Wall=${r.wallMs}ms`);
-    }
-
-    expect(results.length).toBe(3);
-  });
-
-  it('BENCH-03: A/B comparison — Codex calls and wall time', { timeout: 60000 }, async () => {
-    const seq = await runSequentialBaseline(CORRECT_DAG);
-    const seqPi = seq.piCalls;
-    const seqCodex = seq.codexCalls;
-    const seqWall = seq.wallMs;
-    await teardownBenchmark(seq.ctx);
-    await new Promise(r => setTimeout(r, 200));
-
-    const orch = await runOrchestratedBaseline(CORRECT_DAG, 4, 50, 20);
-    const orchPi = orch.piCalls;
-    const orchCodex = orch.codexCalls;
-    const orchWall = orch.wallMs;
-
-    console.log('[BENCH-03] A/B Comparison:');
-    console.log(`  Sequential: Pi=${seqPi}, Codex=${seqCodex}, Wall=${seqWall}ms`);
-    console.log(`  Orchestrated: Pi=${orchPi}, Codex=${orchCodex}, Wall=${orchWall}ms`);
-    console.log(`  Wall time ratio: ${(orchWall / seqWall * 100).toFixed(1)}%`);
-
-    // Orchestrated wall time should be lower (parallel execution)
-    expect(orchWall, 'orchestrated wall time should be less than sequential').toBeLessThan(seqWall);
-
-    // Same fake workload: only the review structure changes.
-    expect(orchPi, 'orchestrated Pi calls').toBe(seqPi);
-    expect(orchCodex, 'token-efficient Codex calls').toBeLessThan(seqCodex);
-
-    await teardownBenchmark(orch.ctx);
-  });
-
-  it('BENCH-04: synthetic call-structure calculator is not Provider token evidence', { timeout: 30000 }, () => {
-    const syntheticStructure = {
-      synthetic: true as const,
-      defaultPerTaskReviews: CORRECT_DAG.length,
-      tokenEfficientStageReviews: 1,
-    };
-
-    console.log('[BENCH-04] synthetic scheduling structure only; no Provider token percentage is claimed');
-    expect(syntheticStructure.synthetic).toBe(true);
-    expect(syntheticStructure.tokenEfficientStageReviews).toBeLessThan(syntheticStructure.defaultPerTaskReviews);
+    // Git and SQLite times vary by host. Report observed medians without timing thresholds.
+    const medians = scenarios.map((scenario, index) => {
+      const values = samples[index];
+      expect(values).toHaveLength(3);
+      const median = (field: keyof Sample) => values.map(v => v[field]).sort((a, b) => a - b)[1];
+      return {
+        ...scenario, wallMs: Math.round(median('wallMs')), piCalls: median('piCalls'), codexCalls: median('codexCalls'),
+      };
+    });
+    console.log('[06-BENCH] Synthetic scheduling only. No real provider token, cost or speedup claims.', JSON.stringify({
+      synthetic: true, tasks: CORRECT_DAG.length, rounds: 3, ...delays, medians,
+    }));
   });
 });
 

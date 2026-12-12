@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inspectBridgeRepositoryIdentity, parseVersionParts, versionAtLeast } from '../../src/cli/commands/doctor.js';
+import { inspectBridgeRepositoryIdentity, inspectMigrationAssets, parseVersionParts, versionAtLeast } from '../../src/cli/commands/doctor.js';
 
 const tempRoots: string[] = [];
 
@@ -19,6 +19,19 @@ afterEach(() => {
 });
 
 describe('doctor Bridge repository identity', () => {
+  it('checks bundled SQL even in an installed package without src', () => {
+    const root = tempRoot();
+    const dir = join(root, 'dist/state/migrations/sqlite');
+    mkdirSync(dir, { recursive: true });
+    expect(inspectMigrationAssets(root)).toEqual({ count: 0, expected: 15, complete: false });
+    for (let n = 1; n <= 15; n++) {
+      writeFileSync(join(dir, String(n).padStart(3, '0') + '_test.sql'), 'SELECT 1;');
+    }
+    expect(inspectMigrationAssets(root)).toEqual({ count: 15, expected: 15, complete: true });
+    renameSync(join(dir, '003_test.sql'), join(dir, '016_test.sql'));
+    expect(inspectMigrationAssets(root).complete).toBe(false);
+  });
+
   it('accepts the formal bridge-orchestrator package identity', () => {
     const root = tempRoot();
     writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'bridge-orchestrator' }), 'utf8');

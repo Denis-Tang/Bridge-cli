@@ -1,6 +1,6 @@
 # Real Provider A/B Runbook
 
-版本 1.0.1 | 状态：截至 2026-08-02 未执行的用户操作手册（不授权任何真实 Provider 调用）
+更新于 2026-12-12。尚未执行真实的同任务对照。本文不授权模型调用。
 
 ## 0. 重要声明
 
@@ -21,8 +21,8 @@
 ### 2.1 创建一次性仓库
 
 ```powershell
-# 从精简可运行版创建 disposable 副本（不在原项目内操作）
-git clone "C:\path\to\backup-project" "C:\path\to\temp\ab-disposable-YYYYMMDD-HHmmss"
+# 仅从已脱敏、已冻结的测试夹具创建临时副本，在目标项目之外操作
+git clone "C:\path\to\sanitized-fixture" "C:\path\to\temp\.brainctl-dev\ab-disposable-YYYYMMDD-HHmmss"
 ```
 
 **注意事项：**
@@ -30,24 +30,24 @@ git clone "C:\path\to\backup-project" "C:\path\to\temp\ab-disposable-YYYYMMDD-HH
 - 副本不得包含 `.env` 文件。若有，立即删除。
 - 确认副本不含 API key、token、密码等凭据：
   ```powershell
-  rg -l "(sk-|api_key|token|secret|password)" --ignore-case "C:\path\to\temp\ab-disposable-*" -g "!.git" 2>&1
+  rg -l "(sk-|api_key|token|secret|password)" --ignore-case "C:\path\to\temp\.brainctl-dev\ab-disposable-*" -g "!.git" 2>&1
   ```
   若有命中，必须清理后再继续。
 
 ### 2.2 固定版本
 
 ```powershell
-cd "C:\path\to\temp\ab-disposable-YYYYMMDD-HHmmss"
+cd "C:\path\to\temp\.brainctl-dev\ab-disposable-YYYYMMDD-HHmmss"
 
-# 记录固定版本信息
-node --version > ab-version-info.txt
-npm --version >> ab-version-info.txt
-
-# 从 package.json 提取版本
-node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf-8')).version)" >> ab-version-info.txt
+# 确认版本和起点，记录保存在仓库之外
+node --version
+npm --version
+git rev-parse HEAD
+pi --version
+codex --version
 ```
 
-这些版本信息将填入结果报告的 `modelInfo.providerVersion`。
+为每轮记录 Bridge 的提交、Node 版本、两个 CLI 的版本、实际模型和服务端标识。不能仅用目标项目的 package.json 版本代替 `modelInfo.providerVersion`。测试目录必须位于独立的 `.brainctl-dev` 子目录，在使用前另行确认其中不含真实项目和凭据。
 
 ### 2.3 创建目标分支
 
@@ -73,14 +73,12 @@ Mode 1 (Sequential Baseline) × 3 → Mode 2 (Default Orchestrated) × 3 → Mod
 
 ### 4.1 开始前
 
-```powershell
-# 重置目标分支到基础 commit
-git checkout ab-target
-git reset --hard <基础commit>
+每轮从同一份脱敏夹具的冻结提交创建全新副本，使用同名目标分支。保留前一轮证据，避免上轮数据库、缓存和 worktree 影响结果。使用以下只读命令核对初始状态。若起点不符、存在意外改动或额外工作树，停止本轮，核实原因。
 
-# 清理残留工作树
+```powershell
+git rev-parse HEAD
+git status --porcelain
 git worktree list
-git worktree prune
 ```
 
 ### 4.2 运行测试
@@ -90,8 +88,8 @@ git worktree prune
 | 模式 | 命令（示例） |
 |------|-------------|
 | Sequential Baseline | 原始 Codex/Pi 调用入口，无编排 |
-| Default Orchestrated | 项目默认入口（含编排/scheduler/retry） |
-| Token-Efficient | Token-efficient 配置入口 |
+| Default Orchestrated | 显式传入 `--execution-mode default`，保留编排和逐任务审查 |
+| Token-Efficient | 显式传入 `--execution-mode token-efficient`，保留阶段聚合审查 |
 
 > **注意**：具体命令取决于项目实际 CLI 入口。必须在授权后、执行前确定并固定，不得在各轮间更改。
 
@@ -168,50 +166,37 @@ git worktree prune
 | 检测到凭据泄漏 | 立即停止全部，清理日志 |
 | 检测到非 disposable 环境 | 立即停止，不记录任何结果 |
 
-## 6. 使用 Validator
+## 6. 离线验算
 
-### 6.1 语法检查
+### 6.1 两种离线检查
 
-```powershell
-node --check tools/validate-real-provider-ab-report.mjs
+```sh
+npm run bench
+npm run ab:compare -- --demo
 ```
 
-### 6.2 验证结果报告
+第一条使用临时 Git 项目和模拟模型执行 3 组各 3 轮的调度实验，检查每个目标文件和最终审查覆盖。单并发组仍然使用调度器，不能替代真实实验的原始顺序基准。
 
-```powershell
-node tools/validate-real-provider-ab-report.mjs --report ab-results.json
+第二条用内置合成数据演示统计和校验，最终状态是 `SYNTHETIC`。两条命令无需任何模型权限，也不能作为真实 A/B 通过的证明。
+
+### 6.2 验证已有报告
+
+报告格式见[结果模板](REAL-PROVIDER-AB-RESULT-TEMPLATE.json)。模板本身是 JSON Schema，需传入符合该结构的实验数据。
+
+```sh
+npm run ab:compare -- --report ./ab-results.json
+npm run --silent ab:compare -- --report ./ab-results.json --json
 ```
 
-退出码：
-- `0`：PASS — A/B 全部通过
-- `1`：FAIL — 存在失败项
-- `2`：用法错误
+| 退出码 | 含义 |
+|---|---|
+| 0 | `--demo` 的演示完成，或 `--report` 提交的 confirmed 数据通过内部一致性、正确性和效率校验 |
+| 1 | 文件读取失败、JSON 无效、数据不一致、门槛未达到或将 synthetic 数据传入 `--report` |
+| 2 | 命令参数错误 |
 
-### 6.3 理解输出
+每组轮次从 1 开始连续编号，顺序可乱，至少 3 轮。保留失败轮并计入统计，取消轮单独计数。缺失或未确认的指标显示为 `n/a` 或 JSON 的 `null`。任务、质量门、验收指纹及模型与版本必须一致。任一轮正确性失败或取消都会阻止整份报告通过。效率门看相对顺序基准的 Codex 输入量或调用次数中位数，至少一项下降 30%。
 
-**成功输出示例：**
-```
-=== Correctness Gate: PASS ===
-
-=== Efficiency Gate ===
-  Codex input reduction: 42.3% (threshold: 30.0%) ✓ met
-  Codex call reduction:   28.1% (threshold: 30.0%)
-  Efficiency gate: PASS ✓
-
-=== A/B Summary ===
-  (每模式中位数/范围)
-
-=== Overall: PASS ===
-```
-
-**失败输出示例：**
-```
-sequential-baseline repeat #2: /correctness/runStatus — correctness_fail
-default-orchestrated repeat #1: /usage/codex/inputTokens — missing_or_invalid
-token-efficient repeat #3: /efficiency-gate — efficiency_gate_fail
-```
-
-输出仅包含 mode、repeat number、JSON 字段路径、失败类别。不包含敏感值。
+失败项提供模式、轮次、JSON 字段路径和类别。工具不回显原文，也不读取 `evidencePaths` 指向的文件。**报告通过只说明所填数据通过校验。** 还须独立核验 G1–G5、Provider 原始计量、提交与证据文件的真实性。由本机模拟数据改写标签生成的报告不构成实测。
 
 ## 7. 判定标准
 
@@ -220,11 +205,11 @@ token-efficient repeat #3: /efficiency-gate — efficiency_gate_fail
 必须**同时**满足：
 
 1. 前置门 G1-G5 全部满足。
-2. 全部 9 轮完成（无 cancelled）。
+2. 每组至少 3 轮，所有轮次完成，无 cancelled。
 3. 每轮 C1-C9 正确性全部通过。
 4. Codex input 或调用数下降 ≥30%。
 5. 所有数据标签为 `confirmed`。
-6. Validator 退出码为 0。
+6. 使用 `--report` 验算结果为 PASS，并已独立核对证据原件。
 
 ### 7.2 必须判定 FAIL/停止
 
@@ -242,10 +227,10 @@ token-efficient repeat #3: /efficiency-gate — efficiency_gate_fail
 
 ```powershell
 # 离开 disposable 目录
-cd "C:\path\to\backup-project"
+cd "C:\path\to\sanitized-fixture"
 
 # 删除 disposable 副本（可选，建议保留至验收完成）
-# Remove-Item -Recurse -Force "C:\path\to\temp\ab-disposable-*"
+# Remove-Item -Recurse -Force "C:\path\to\temp\.brainctl-dev\ab-disposable-*"
 ```
 
 ## 9. 版本历史

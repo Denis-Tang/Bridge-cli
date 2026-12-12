@@ -9,16 +9,19 @@ permissions:
 
 jobs:
   check:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        node: [24]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 24
           cache: npm
-      - run: npm ci
+      - run: npm ci --replace-registry-host=registry.npmmirror.com
       - run: npm run check
+      - run: npm run check:package
+      - run: node scripts/demo.mjs
+      - run: npm run ab:compare -- --demo

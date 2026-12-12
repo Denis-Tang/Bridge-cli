@@ -1,12 +1,7 @@
-import Ajv from 'ajv';
+import Ajv, { type ValidateFunction } from 'ajv';
 import addFormats from 'ajv-formats';
-import { readFileSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
+import workerResultSchema from '../schemas/worker-result.schema.json' with { type: 'json' };
 import type { WorkerResult } from '../types/protocol.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /**
  * Result of parsing a WorkerResult from raw output.
@@ -17,26 +12,7 @@ export interface ParseResult {
   errors: string[];
 }
 
-// Lazy-load schema validator
-let _validate: ((data: unknown) => boolean) | null = null;
-let _ajvErrors: string[] = [];
-
-function getValidator(): (data: unknown) => boolean {
-  if (!_validate) {
-    const ajv = new Ajv({ allErrors: true });
-    addFormats(ajv);
-    try {
-      const schemaPath = resolve(__dirname, '../../src/schemas/worker-result.schema.json');
-      const schema = JSON.parse(readFileSync(schemaPath, 'utf-8'));
-      _validate = ajv.compile(schema);
-    } catch (err) {
-      throw new Error(
-        `Failed to load worker-result schema: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-  return _validate;
-}
+let validateWorkerResult: ValidateFunction<WorkerResult> | undefined;
 
 /**
  * Extract a WorkerResult JSON from raw Pi output.
@@ -268,19 +244,15 @@ function isValidTokenUsageShape(value: unknown): boolean {
  */
 function validateAndReturn(data: unknown, existingErrors: string[]): ParseResult {
   try {
-    const validate = getValidator();
+    validateWorkerResult ??= addFormats(new Ajv({ allErrors: true })).compile<WorkerResult>(workerResultSchema);
     const normalized = normalizeWorkerResultShapes(data as Record<string, unknown>);
-    if (validate(normalized)) {
-      return { success: true, workerResult: normalized as unknown as WorkerResult, errors: existingErrors };
+    if (validateWorkerResult(normalized)) {
+      return { success: true, workerResult: normalized, errors: existingErrors };
     }
 
-    // Validation failed - collect errors
-    const schemaErrors: string[] = [];
-    if ((validate as any).errors) {
-      for (const err of (validate as any).errors as Array<{ instancePath: string; message: string }>) {
-        schemaErrors.push(`${err.instancePath || '(root)'}: ${err.message}`);
-      }
-    }
+    const schemaErrors = (validateWorkerResult.errors ?? []).map(
+      (err) => `${err.instancePath || '(root)'}: ${err.message}`,
+    );
     return {
       success: false,
       workerResult: null,

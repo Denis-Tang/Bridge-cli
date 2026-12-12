@@ -1,25 +1,9 @@
-import { Command } from 'commander';
-import { execFileSync } from 'node:child_process';
-import { resolve as pathResolve } from 'node:path';
-import { readSqliteConfigFromEnv } from '../../state/sqlite-config.js';
-import { SqliteStateStore } from '../../state/sqlite-store.js';
-import { SqliteMigrationRunner } from '../../state/sqlite-migration-runner.js';
-import { StageScheduler, type SchedulerConfig } from '../../core/stage-scheduler.js';
-import { WindowsResourceSampler } from '../../core/resource-sampler.js';
-import { loadRuntimeProjectConfig, schedulerConfigFromResolved } from '../../core/project-runtime-config.js';
-import { validateRealProjectExecution } from '../../core/real-project-gate.js';
-import {
-  getGovernanceConfig, resetGovernanceConfigCache,
-  approveDecision, getAllPendingApprovals,
-} from '../../core/decision-gate.js';
+import { approveDecision } from '../../core/decision-gate.js';
 import { setPerRunBudget } from '../../core/budget-policy-store.js';
 import type { PolicyType } from '../../types/m4-types.js';
-import {
-  runPreflightReconciliation,
-  hasBlockingFindings,
-  printPreflightBlocked,
-} from './reconcile.js';
+import { executeRun, runCommand, type RunCommandOptions } from './run-command.js';
 import { resolveStagePause } from '../../core/pause-service.js';
+import { checkReviewRetryEvidence } from '../../core/resume-evidence.js';
 import type { PauseRecord } from '../../types/pause-types.js';
 
 export function requireMatchingPauseConfirmation(
@@ -75,273 +59,93 @@ export function validateProductDecisionResume(
   return decisionNote;
 }
 
-export const resumeCommand = new Command('resume')
-  .description('恢复暂停的 run。M4: --increase-budget 提高 Token 限额')
-  .argument('<run-id>', 'run ID')
-  .option('--adaptive-concurrency', '启用 M3 自适应并发')
-  .option('--max-parallel-tasks <n>', '最大并行任务数 (1-16)', parseInt)
-  .option('--allow-real-project', '允许对非 disposable 项目恢复真实 Pi/Codex 施工')
-  .option('--target-branch <branch>', '目标合并分支（默认当前分支）')
-  .option('--execution-mode <mode>', '执行模式覆盖: token-efficient, simple 或 default')
-  .option('--db <path>', 'SQLite 状态库路径；优先于 BRAINCTL_SQLITE_PATH')
-  .option('--increase-budget <n>', 'M4: 提高 Token 预算上限（token 数）', parseInt)
-  .option('--policy-type <type>', 'M4: 预算类型 (codex_plan|codex_review_stage|pi_run|pi_task|pi_attempt)')
-  .option('--approve <decision-id>', 'M4: 批准指定决策 ID 后恢复')
-  .option('--decision-note <text>', 'M4: product_decision 暂停的显式决策说明（仅写入 pause_records.resolution_note）')
-  .option('--confirm-pause <pause-id>', '确认当前结构化暂停记录 ID 后恢复')
-  .action(async (runId: string, options: {
-    adaptiveConcurrency?: boolean; maxParallelTasks?: number;
-    allowRealProject?: boolean; targetBranch?: string;
-    executionMode?: string;
-    increaseBudget?: number; policyType?: string; approve?: string;
-    decisionNote?: string;
-    confirmPause?: string;
-    db?: string;
-  }) => {
-    console.log('═'.repeat(50));
-    console.log('  brainctl resume');
-    console.log('═'.repeat(50));
-
-    try {
-      const config = readSqliteConfigFromEnv(undefined, options.db);
-      const store = SqliteStateStore.create(config.path);
-
-      const run = await store.getRun(runId);
-      if (!run) {
-        console.log(`  ✗ Run ${runId} 不存在。`);
-        await store.close();
-        process.exit(1);
-      }
-
-      const realProjectGate = validateRealProjectExecution(run.projectRoot, options.allowRealProject === true);
-      if (!realProjectGate.allowed) {
-        console.log(`  ✗ ${realProjectGate.reason}`);
-        await store.close();
-        process.exit(1);
-      }
-
-      const runtime = loadRuntimeProjectConfig(run.projectRoot, {
-        snapshotText: run.executionConfigSnapshot,
-        cliOverrides: {
-          targetBranch: options.targetBranch,
-          maxParallelTasks: options.maxParallelTasks,
-          resourceSamplingEnabled: options.adaptiveConcurrency === true ? true : undefined,
-          executionMode: options.executionMode,
-        },
-      });
-
-      // ── M5: Preflight reconciliation (zero-write, before any state change) ──
-      const preflightFindings = await runPreflightReconciliation(store, runId, 'resume_preflight');
-      if (hasBlockingFindings(preflightFindings)) {
-        printPreflightBlocked(preflightFindings, runId);
-        await store.close();
-        process.exit(1);
-      }
-
-      // Now safe to apply migrations and proceed
-      const runner = new SqliteMigrationRunner(config, store.getDatabase());
-      runner.applyPending();
-
-      const stagesBeforeResume = await store.listStages(runId);
-      const pausedStages = stagesBeforeResume.filter((stage) => stage.status === 'paused');
-      if (pausedStages.length > 1) {
-        throw new Error(`Run ${runId} 同时存在 ${pausedStages.length} 个暂停阶段；一次只能精确恢复一个 PauseRecord。`);
-      }
-      const pausedStage = pausedStages[0] ?? null;
-      const activePause = pausedStage
-        ? requireMatchingPauseConfirmation(
-            await store.getActivePauseForStage(pausedStage.id),
-            options.confirmPause,
-          )
-        : null;
-      const decisionNote = validateProductDecisionResume(activePause, {
-        approve: options.approve,
-        decisionNote: options.decisionNote,
-      });
-
-      // ── M4: Handle token budget resume ──
-      if (options.increaseBudget !== undefined || options.approve || options.policyType) {
-        // H3b: `--increase-budget` only raises TOKEN limits. When the blocking
-        // pause is a cost (amount) budget exhaustion, the command would
-        // succeed silently without unblocking anything; reject it explicitly
-        // with the correct remedy instead.
-        if (options.increaseBudget !== undefined && isCostBudgetPauseReason(activePause?.reasonCode ?? null)) {
-          console.log('  ✗ 当前暂停是调用配额（costBudget，无单位、非金额）耗尽；--increase-budget 只提高 Token 限额，对调用配额无效。');
-          console.log('  请编辑 .brainctl/project.json 的 costBudget.limit，然后重新 resume。');
-          await store.close();
-          process.exit(1);
-        }
-        resetGovernanceConfigCache();
-        const govCfg = getGovernanceConfig(run.projectRoot);
-        if (!govCfg.enabled) {
-          console.log('  ✗ M4 治理未开启。无法使用 --increase-budget / --approve。');
-          console.log('  请先运行: brainctl config set governance.enabled true');
-          await store.close();
-          process.exit(1);
-        }
-
-        // Approve specific decision first
-        if (options.approve) {
-          const ok = await approveDecision(store, options.approve);
-          if (!ok) {
-            console.log(`  ✗ 决策 ${options.approve} 批准失败（不存在或已处理）。`);
-            await store.close();
-            process.exit(1);
-          }
-          console.log(`  ✓ 决策已批准: ${options.approve}`);
-        }
-
-        // All pending approvals must be handled before resume
-        const { g1, g2, g3 } = await getAllPendingApprovals(store, runId);
-        const allPending = [...g1, ...g2, ...g3];
-        if (allPending.length > 0) {
-          console.log(`  ✗ 仍有 ${allPending.length} 个决策待确认:`);
-          for (const d of allPending) {
-            console.log(`    ${d.id} [${d.gate}] ${d.decisionType} — ${d.status}`);
-          }
-          console.log('  请逐项确认后再 resume。');
-          await store.close();
-          process.exit(1);
-        }
-
-        // Increase budget if requested
-        if (options.increaseBudget !== undefined) {
-          const pt = (options.policyType || 'pi_run') as PolicyType;
-          const validTypes: PolicyType[] = ['codex_plan', 'codex_review_stage', 'pi_run', 'pi_task', 'pi_attempt'];
-          if (!validTypes.includes(pt)) {
-            console.log(`  ✗ 无效的 policy-type: ${pt}`);
-            console.log(`  有效值: ${validTypes.join(', ')}`);
-            await store.close();
-            process.exit(1);
-          }
-
-          if (options.increaseBudget < 100 || options.increaseBudget > 10_000_000) {
-            console.log('  ✗ --increase-budget 必须在 100-10000000 之间');
-            await store.close();
-            process.exit(1);
-          }
-
-          await setPerRunBudget(store, runId, pt, options.increaseBudget, 'pause');
-          console.log(`  ✓ ${pt} 预算提高到 ${options.increaseBudget} tokens`);
-
-          await store.createEvent({
-            id: `${runId}-ev-budget-resume-${Date.now()}`,
-            runId,
-            eventType: 'token_budget_resumed',
-            eventData: { policyType: pt, newLimit: options.increaseBudget },
-          });
-        }
-      }
-
-      // ── Check run state ──
-      if (run.status !== 'waiting_decision' && run.status !== 'running') {
-        if (!pausedStage) {
-          console.log(`  ✗ Run ${runId} 没有暂停的阶段。状态: "${run.status}"`);
-          await store.close();
-          process.exit(1);
-        }
-      }
-
-      let maxParallelTasks = runtime.resolved.maxParallelTasks;
-      if (options.maxParallelTasks !== undefined) {
-        if (isNaN(options.maxParallelTasks) || options.maxParallelTasks < 1 || options.maxParallelTasks > 16) {
-          console.log('  ✗ --max-parallel-tasks must be between 1 and 16');
-          await store.close();
-          process.exit(1);
-        }
-        maxParallelTasks = options.maxParallelTasks;
-      }
-
-      const adaptiveEnabled = options.adaptiveConcurrency === true;
-      if (adaptiveEnabled) {
-        console.log(`  M3 自适应并发: 启用 (max ${maxParallelTasks} tasks)`);
-      }
-
-      const targetBranch = runtime.resolved.targetBranch || resolveTargetBranch(run.projectRoot, options.targetBranch);
-      console.log(`  目标分支: ${targetBranch}`);
-      console.log(`  执行模式: ${runtime.resolved.executionMode}`);
-
-      if (pausedStage && activePause) {
-        const { g1, g2, g3 } = await getAllPendingApprovals(store, runId);
-        const pendingApprovals = [...g1, ...g2, ...g3];
-        if (pendingApprovals.length > 0) {
-          throw new Error(
-            `PauseRecord ${activePause.id} 仍有 ${pendingApprovals.length} 个专门批准待处理；Stage 保持 paused。`,
-          );
-        }
-        const resolved = await resolveStagePause(store, {
-          pauseId: activePause.id,
-          stageId: pausedStage.id,
-          resolutionNote: activePause.requiredApprovalType === 'product_decision'
-            ? decisionNote
-            : `Confirmed by brainctl resume --confirm-pause ${activePause.id}`,
-          approvalDecisionId: activePause.decisionId,
-        });
-        if (!resolved) {
-          throw new Error(
-            `PauseRecord ${activePause.id} 无法恢复：阶段状态已变化，或专用批准尚未生效/已经过期。`,
-          );
-        }
-        console.log(`  ✓ 已原子解决暂停: ${activePause.id}`);
-      }
-
-      const now = new Date().toISOString();
-      await store.updateRunStatus(runId, 'running', now);
-      await store.createEvent({
-        id: `${runId}-ev-resume-${Date.now()}`,
-        runId,
-        eventType: 'run_resumed',
-        eventData: { resumedAt: now },
-      });
-
-      const schedulerConfig: Partial<SchedulerConfig> & { projectRoot: string } = {
-        ...schedulerConfigFromResolved(runtime.resolved, getGovernanceConfig(run.projectRoot).enabled),
-        targetBranch,
-        maxParallelTasks,
-        resourceSamplingEnabled: adaptiveEnabled || runtime.resolved.resourceSampling.enabled,
-      };
-
-      const scheduler = new StageScheduler(store, schedulerConfig);
-      console.log('  ▶ Resuming scheduler...');
-      await scheduler.startRun(runId);
-      console.log('  ▶ Scheduler completed.');
-
-      const finalRun = await store.getRun(runId);
-      const finalStatus = finalRun?.status || 'unknown';
-      console.log('  Final run status: ' + finalStatus);
-      // The scheduler returning normally does NOT mean the run finished: it also
-      // returns after pausing for a decision. Reporting success here (and exiting
-      // 0) would let a caller treat a paused run as a completed one.
-      if (finalStatus === 'completed') {
-        console.log('  ✅ Run ' + runId + ' completed.');
-      } else {
-        console.log('  ⏸ Run ' + runId + ' did NOT complete (status: ' + finalStatus + ').');
-        for (const stage of await store.listStages(runId)) {
-          const pause = await store.getActivePauseForStage(stage.id);
-          if (pause) {
-            console.log('     待处理暂停 (stage ' + stage.stageNumber + '): ' + pause.id
-              + ' — ' + pause.reasonCode + ' (' + pause.category + ')');
-          }
-        }
-        console.log('  运行 `brainctl status ' + runId + '` 查看详情；解决后再次 resume。');
-        process.exitCode = 2;
-      }
-      await store.close();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`  ✗ 错误: ${msg}`);
-      process.exitCode = 1;
-    }
-
-    console.log('═'.repeat(50));
-  });
-
-function resolveTargetBranch(projectRoot: string, requestedTargetBranch?: string): string {
-  const explicit = requestedTargetBranch?.trim();
-  if (explicit) return explicit;
-  return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-    cwd: pathResolve(projectRoot),
-    encoding: 'utf-8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+interface ResumeOptions extends RunCommandOptions {
+  increaseBudget?: number;
+  policyType?: PolicyType;
+  decisionNote?: string;
+  confirmPause?: string;
 }
+
+const policyTypes: PolicyType[] = ['codex_plan', 'codex_review_stage', 'stage_review', 'pi_run', 'pi_task', 'pi_attempt'];
+
+export const resumeCommand = runCommand('resume')
+  .description('恢复运行，暂停阶段需要显式确认')
+  .option('--increase-budget <n>', '提高 Token 预算上限', Number)
+  .option('--policy-type <type>', `预算类型 ${policyTypes.join('|')}`)
+  .option('--decision-note <text>', '产品决策说明')
+  .option('--confirm-pause <pause-id>', '确认当前暂停记录 ID')
+  .action((id: string | undefined, options: ResumeOptions) =>
+    executeRun('resume', id, options, async (store, run, governance, decision) => {
+      const runId = run.id;
+      const paused = (await store.listStages(runId)).filter(stage => stage.status === 'paused');
+      if (paused.length > 1) throw new Error('多个阶段同时暂停，无法确定要恢复的记录。请先执行 reconcile 诊断。');
+      const stage = paused[0];
+      if (!stage && (options.confirmPause !== undefined || id === undefined)) {
+        throw new Error('当前没有暂停阶段。请核对运行 ID 和暂停记录。');
+      }
+      const pause = stage
+        ? requireMatchingPauseConfirmation(await store.getActivePauseForStage(stage.id), options.confirmPause)
+        : null;
+      if (pause && !pause.recoverable) throw new Error('当前暂停不可直接恢复，请先执行 reconcile 诊断。');
+      if (decision && (decision.gate === 'G1' || (decision.status === 'approved' && pause?.decisionId !== decision.id))) {
+        throw new Error('请指定当前暂停所需的执行或合并决策。');
+      }
+      if (decision?.decisionType === 'product_decision' && decision.id !== pause?.decisionId) {
+        throw new Error('产品决策必须与当前暂停记录匹配。');
+      }
+      // Another pending gate may be acknowledged separately. It must never
+      // resolve a product pause or stand in for the user's written answer.
+      const separateApproval = pause?.requiredApprovalType === 'product_decision'
+        && decision?.status === 'pending' && decision.id !== pause.decisionId;
+      const note = separateApproval ? '' : validateProductDecisionResume(pause, options);
+      const limit = options.increaseBudget;
+      const policyType = options.policyType ?? 'pi_run';
+      // Validate all arguments before recording an approval or modifying token limits.
+      if (options.policyType !== undefined && limit === undefined) throw new Error('--policy-type 需与 --increase-budget 联用。');
+      if (limit !== undefined) {
+        if (isCostBudgetPauseReason(pause?.reasonCode)) {
+          throw new Error('当前暂停涉及调用配额 costBudget。--increase-budget 仅适用于 Token 限额。');
+        }
+        if (!governance) throw new Error('请先在目标项目中启用 governance.enabled。');
+        if (!policyTypes.includes(policyType)) throw new Error(`无效的 --policy-type：${policyType}`);
+        if (!Number.isInteger(limit) || limit < 100 || limit > 10_000_000) {
+          throw new Error('--increase-budget 必须是 100 到 10000000 之间的整数。');
+        }
+      }
+      if (pause?.reasonCode === 'reviewer_unavailable') {
+        const issue = await checkReviewRetryEvidence(store, pause);
+        if (issue) throw new Error(`无法重试审查（${issue}）。请核对原分支、提交和工作区，确保没有未提交或未跟踪的文件。`);
+      }
+      if (decision?.status === 'pending' && !await approveDecision(store, decision.id)) {
+        throw new Error(`无法批准决策 ${options.approve}。`);
+      }
+      const pending = await store.getPendingApprovals(runId);
+      if (separateApproval || pending.length) {
+        for (const decision of pending) console.log(`  ${decision.id} · ${decision.gate} · ${decision.decisionType}`);
+        console.log('  请逐项确认后再恢复，产品决策需随 --decision-note 一起确认。');
+        process.exitCode = options.approve ? 2 : 1;
+        return false;
+      }
+      if (limit !== undefined) {
+        await setPerRunBudget(store, runId, policyType, limit, 'pause');
+        await store.createEvent({
+          id: `${runId}-ev-budget-resume-${Date.now()}`, runId, eventType: 'token_budget_resumed',
+          eventData: { policyType, newLimit: limit },
+        });
+      }
+      if (pause) {
+        const resolved = await resolveStagePause(store, {
+          pauseId: pause.id, stageId: stage.id,
+          resolutionNote: pause.requiredApprovalType === 'product_decision'
+            ? note : `Confirmed by brainctl resume --confirm-pause ${pause.id}`,
+          approvalDecisionId: pause.decisionId,
+        });
+        if (!resolved) throw new Error(`暂停记录 ${pause.id} 状态已变化，或专用批准尚未生效或已经过期。`);
+      }
+      const now = new Date().toISOString();
+      if (!await store.updateRunStatus(runId, 'running', now)) throw new Error('运行状态已变化，请重新检查。');
+      await store.createEvent({
+        id: `${runId}-ev-resume-${Date.now()}`, runId, eventType: 'run_resumed', eventData: { resumedAt: now },
+      });
+      return true;
+    }));

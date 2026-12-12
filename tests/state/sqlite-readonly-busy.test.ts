@@ -62,6 +62,44 @@ async function seededDb(): Promise<{ root: string; dbPath: string }> {
 }
 
 describe('SQLite read-only and busy timeout boundaries', () => {
+  it('limits recent runs across projects but returns every open run for the requested project', async () => {
+    const { root, dbPath } = await seededDb();
+    const writer = SqliteStateStore.create(dbPath);
+    try {
+      const db = writer.getDatabase();
+      db.prepare("UPDATE runs SET created_at = '2020-01-01' WHERE id = 'run-ro'").run();
+      const add = db.prepare(`INSERT INTO runs
+        (id, project_id, project_root, request_text, status, created_at, updated_at, finished_at)
+        VALUES (?, 'p', ?, 'request', ?, ?, '2025-01-01', ?)`);
+      for (let n = 10; n <= 20; n++) {
+        add.run(`r${n}`, root, 'running', '2024-01-01', null);
+      }
+      for (const status of ['completed', 'failed', 'canceled']) {
+        add.run(status, root, status, '2023-01-01', '2024-01-01');
+      }
+      add.run('finished', root, 'completed', '2025-01-01', '2025-01-02');
+      add.run('other', join(root, 'nested'), 'running', '2025-01-01', null);
+    } finally {
+      await writer.close();
+    }
+
+    const reader = SqliteStateStore.openReadonly(dbPath);
+    try {
+      const recent = await reader.listRecentRuns();
+      expect(recent.map(run => run.id)).toEqual([
+        'other', 'finished', 'r20', 'r19', 'r18', 'r17', 'r16', 'r15', 'r14', 'r13',
+      ]);
+      expect(recent[1].finishedAt).toBe('2025-01-02');
+      const open = await reader.listOpenRunsForProject(root);
+      expect(open.map(run => run.id)).toEqual([
+        'r20', 'r19', 'r18', 'r17', 'r16', 'r15', 'r14', 'r13', 'r12', 'r11', 'r10', 'run-ro',
+      ]);
+      expect(await reader.listOpenRunsForProject(join(root, 'missing'))).toEqual([]);
+    } finally {
+      await reader.close();
+    }
+  });
+
   it('opens a query-only store without changing DB bytes or sidecar set', async () => {
     const { root, dbPath } = await seededDb();
     const beforeFiles = readdirSync(root).sort();

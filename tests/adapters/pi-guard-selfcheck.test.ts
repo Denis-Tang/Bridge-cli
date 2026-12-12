@@ -4,8 +4,8 @@
 // timeout → fail closed, malformed → fail closed, no downgrade path,
 // version drift warning, zero-fee, probe isolation.
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -55,17 +55,19 @@ let markerDir: string;
 
 beforeEach(() => {
   resetGuardSelfCheckCache();
-  markerDir = path.join(tmpdir(), `pi-guard-probe-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  mkdirSync(markerDir, { recursive: true });
+  markerDir = mkdtempSync(path.join(tmpdir(), 'pi-guard-probe-test-'));
 });
 
+afterEach(() => rmSync(markerDir, { recursive: true, force: true }));
+
+// RPC is injected. Use Node for the real --version subprocess on every OS.
 function runProbe(mode: 'ok' | 'not_loaded' | 'error' | 'timeout', opts?: Partial<GuardSelfCheckOptions>): ReturnType<typeof runGuardSelfCheck> {
   return runGuardSelfCheck({
     markerDir,
     runner: new ProbeFakeRunner(mode),
     timeoutMs: 300,
-    verifiedPiVersion: '0.82.1',
-    piCommand: 'pi',
+    verifiedPiVersion: process.versions.node,
+    piCommand: process.execPath,
     ...opts,
   });
 }
@@ -80,6 +82,8 @@ describe('R3 Pi guard self-check probe', () => {
   it('T2: extension loaded + handler registered + session event → pass', async () => {
     const r = await runProbe('ok');
     expect(r.ok).toBe(true);
+    expect(r.piVersion).toBe(process.versions.node);
+    expect(r.versionMismatch).toBe(false);
     expect(r.failureCategory).toBeNull();
   });
 
@@ -105,17 +109,24 @@ describe('R3 Pi guard self-check probe', () => {
   });
 
   it('T6: version drift → mismatch flagged (warning), probe still runs and must pass', async () => {
-    const r = await runProbe('ok', { verifiedPiVersion: '9.9.9' }); // verify against a different version
-    // piVersion (real 0.82.1) != 9.9.9 → mismatch true; probe outcome unaffected.
+    const r = await runProbe('ok', { verifiedPiVersion: '9.9.9' });
     expect(r.verifiedPiVersion).toBe('9.9.9');
-    // versionMismatch depends on the actual pi --version on this machine; if pi
-    // is present it must be flagged. Either way the probe itself still ran.
-    expect(r.piVersion).toBeTypeOf('string');
+    expect(r.piVersion).toBe(process.versions.node);
+    expect(r.versionMismatch).toBe(true);
+    expect(r.ok).toBe(true);
+  });
+
+  it('missing version stays unknown and does not mask a failed probe', async () => {
+    const r = await runProbe('not_loaded', { piCommand: path.join(markerDir, 'missing-pi') });
+    expect(r.piVersion).toBeNull();
+    expect(r.versionMismatch).toBe(false);
+    expect(r.ok).toBe(false);
+    expect(r.failureCategory).toBe('extension_not_loaded');
   });
 
   it('T7: probe is zero-fee — the runner receives NO prompt payload and NO model request', async () => {
     const runner = new ProbeFakeRunner('ok');
-    await runGuardSelfCheck({ markerDir, runner, timeoutMs: 300, verifiedPiVersion: '0.82.1', piCommand: 'pi' });
+    await runProbe('ok', { runner });
     // stdin is '' (EOF immediately) and args carry --offline/--no-session — no
     // prompt is ever sent, so no inference can happen.
     for (const log of runner.runLog) {
@@ -128,13 +139,7 @@ describe('R3 Pi guard self-check probe', () => {
   it('T8: probe isolation — markers and probe file live in markerDir, never inside a task worktree', async () => {
     const worktree = path.join(markerDir, 'task-worktree');
     mkdirSync(worktree, { recursive: true });
-    const r = await runGuardSelfCheck({
-      markerDir,
-      runner: new ProbeFakeRunner('ok'),
-      timeoutMs: 300,
-      verifiedPiVersion: '0.82.1',
-      piCommand: 'pi',
-    });
+    const r = await runProbe('ok');
     // Everything the probe wrote is under markerDir root; nothing inside worktree.
     expect(existsSync(path.join(worktree, '.loaded'))).toBe(false);
     expect(r.markerRoot.startsWith(markerDir)).toBe(true);
@@ -179,11 +184,11 @@ describe('R3 PiRpcWorker integration — self-check fail closed', () => {
     return {
       root,
       worker: new PiRpcWorker({
-        workerId: 'w', command: 'pi', args: ['--mode', 'rpc'],
+        workerId: 'w', command: process.execPath, args: ['--mode', 'rpc'],
         workingDirectory: root, sessionDirectory: sessions, rawLogPath: path.join(sessions, 'w.log'),
         timeoutMs: 5000, allowRealPiExecution: true, requireClarification: true,
         clarificationResponder: new FixedResponder() as never,
-        guardSelfCheck: { markerDir, runner: probeRunner, timeoutMs: 300, verifiedPiVersion: '0.82.1', onResult },
+        guardSelfCheck: { markerDir, runner: probeRunner, timeoutMs: 300, verifiedPiVersion: process.versions.node, onResult },
       }, runner),
     };
   }
@@ -207,7 +212,7 @@ describe('R3 PiRpcWorker integration — self-check fail closed', () => {
     mkdirSync(sessions, { recursive: true });
     const runner = new NoCallPiRunner();
     const worker = new PiRpcWorker({
-      workerId: 'w', command: 'pi', args: ['--mode', 'rpc'],
+      workerId: 'w', command: process.execPath, args: ['--mode', 'rpc'],
       workingDirectory: root, sessionDirectory: sessions, rawLogPath: path.join(sessions, 'w.log'),
       timeoutMs: 5000, allowRealPiExecution: true, requireClarification: true,
       clarificationResponder: new FixedResponder() as never,

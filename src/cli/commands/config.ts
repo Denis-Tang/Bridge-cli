@@ -53,9 +53,9 @@ configCommand
       setGovernanceEnabled(projectRoot, enabled);
       console.log(`✓ governance.enabled = ${enabled}`);
       if (enabled) {
-        console.log('  M4 治理已开启。submit 将进行 G1 风险评估并创建审批决策。');
+        console.log('  已开启治理。生成计划时将评估风险并创建必要的审批事项。');
       } else {
-        console.log('  M4 治理已关闭。恢复 M2/M3 默认行为。');
+        console.log('  已关闭治理。重新启用前，结构化规划不会启动 Codex。');
       }
     } else if (key.startsWith('budget.')) {
       const numVal = parseInt(value, 10);

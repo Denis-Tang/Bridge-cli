@@ -19,7 +19,9 @@
 .brainctl/state/brainctl.sqlite
 ```
 
-路径相对于项目根目录。可通过 `BRAINCTL_SQLITE_PATH` 环境变量覆盖。
+结构化规划 `plan`、`status`、`run` 和 `resume` 都以 `--project` 为项目根目录，缺省时使用当前目录。相对路径也以此目录解析。支持 `--db` 的命令按 `--db`、`BRAINCTL_SQLITE_PATH`、默认路径的顺序选取状态库。
+
+旧版从其他目录发起规划时，数据库可能留在原启动目录。用绝对路径指定原库即可继续查询，例如 `bridge status <run-id> --db /path/to/old.sqlite`。多项目共享同一库时，写入操作建议同时给出 `--project` 和 ID。程序会核对运行所属项目，省略 ID 时只接受该项目唯一未结束的运行。查询和执行命令不会自动初始化缺失的库。
 
 ### 首次使用
 
@@ -32,7 +34,7 @@ npm run brainctl -- db migrate --apply
 
 迁移文件位于 `src/state/migrations/sqlite/`，命名格式为 `<版本号>_<名称>.sql`。
 
-迁移命令：
+`bridge doctor`、`bridge db status` 和 `bridge db migrate --dry-run` 都可以用 `--project` 和 `--db` 选择检查目标。安装包内部的迁移文件与 Schema 由 Bridge 自身定位。只读检查不会在缺库时创建目录、数据库或跟踪表。
 
 ```powershell
 # 查看迁移状态
@@ -55,6 +57,8 @@ npm run brainctl -- db migrate --apply
 
 ## Worker 与 Reviewer 配置
 
+结构化 `plan` 会调用真实 Codex 规划，即便执行器选择了 `fake`。只想预览请求时用 `plan "任务" --dry-run`。规划真实 Pi 任务需要同时给出 `--worker real-pi --reviewer codex-cli`。项目文件声明真实工具但命令行没有确认时，规划会在模型调用前停止。若只需离线体验，请在 Bridge 仓库运行 `npm run demo`。
+
 ### Worker 类型
 
 通过 CLI 选项 `--worker <type>` 选择：
@@ -67,7 +71,7 @@ npm run brainctl -- db migrate --apply
 通过 CLI 选项 `--reviewer <type>` 选择：
 
 - **local-rule**（默认）— 本地规则审查，检查 .env 变更、冲突标记、敏感内容。不调用外部 API。
-- **codex-cli** — 使用真实 Codex CLI 临时只读会话审查 supplied diff；默认参数为 `codex exec --ephemeral --sandbox read-only --ignore-user-config --ignore-rules -`。需要 Codex CLI v0.140.0+。
+- **codex-cli** — 使用真实 Codex CLI 临时只读会话审查差异。项目默认参数为 `codex exec --ephemeral --sandbox read-only --ignore-rules --json -`。需要 Codex CLI v0.140.0+。
 
 > 项目配置可冻结 Worker/Reviewer 的命令、参数、模型、超时和并发；run 创建时保存脱敏快照，resume 不会读取后来漂移的项目配置。
 
@@ -78,7 +82,7 @@ npm run brainctl -- db migrate --apply
 默认 `--local-run` 只允许 disposable 路径（包含 `.brainctl-dev/`）。对真实项目执行需要显式传：
 
 ```powershell
-npm run brainctl -- submit "需求" --project "D:/真实项目" --local-run --allow-real-project
+npm run brainctl -- submit "需求" --project "D:/真实项目" --local-run --allow-real-project --worker real-pi --reviewer codex-cli
 ```
 
 安全门条件：
@@ -96,32 +100,17 @@ npm run brainctl -- submit "需求" --project "D:/真实项目" --local-run --al
 - **`DEEPSEEK_API_KEY`** — 仅从环境变量读取，不写入任何配置文件、日志或 Obsidian 记录
 - 使用 `brainctl doctor` 检查 Key 是否存在（只显示"已设置/未设置"，不打印密钥值）
 
-## 全局配置
+## 项目治理
 
-位置：`.brainctl/config.json`（预留，M1 阶段暂不使用）
+结构化规划前，在目标项目根目录设置 `.brainctl/config.json`。以下示例展示启用治理的配置，已有文件只需更新对应字段。
 
 ```json
 {
-  "version": 1,
-  "databasePath": ".brainctl/state/brainctl.sqlite",
-  "obsidianRoot": "<PROJECT_ROOT>",  <!-- 本机绝对路径已脱敏 -->
-  "defaultRecordsFolder": "codex-brain-records",
-  "maxWorkers": 15,
-  "maxHeavyCommands": 3,
-  "reserveMemoryGb": 8,
-  "reserveMemoryPercent": 25,
-  "maxAutomaticReworkRounds": 2,
-  "pi": {
-    "command": "pi",
-    "rpcArgs": ["--mode", "rpc"],
-    "sessionRoot": ".brainctl/pi-sessions"
-  },
-  "codex": {
-    "mode": "cli",
-    "threadReuse": true
-  }
+  "governance": { "enabled": true }
 }
 ```
+
+也可以在目标项目根目录执行 `brainctl config set governance.enabled true`，再用 `brainctl config get governance.enabled` 查看。命令按当前工作目录定位配置。关闭治理或缺少项目调用配额时，结构化规划会在调用 Codex 前停止。
 
 ## 项目接入配置
 
@@ -141,6 +130,7 @@ npm run brainctl -- submit "需求" --project "D:/真实项目" --local-run --al
   "projectId": "my-project",
   "projectRoot": ".",
   "defaultBaseBranch": "release",
+  "allowedPaths": ["src/", "tests/"],
   "executionMode": "token-efficient",
   "qualityGates": {
     "task": [
@@ -221,6 +211,21 @@ npm run brainctl -- submit "需求" --project "D:/真实项目" --local-run --al
 `brainctl recover attempt` 只用于已有可验证 commit 的最新 attempt。命令先以只读方式加载 Run 保存的配置快照，完成 commit/branch/worktree、项目与任务 forbiddenPaths、项目 allowedPaths、`git diff --check` 和任务质量门检查；失败时不迁移或改写 SQLite。
 
 冻结 TaskSpec 之外、Run 项目 `allowedPaths` 之内的文件必须同时提供 `--allow-scope-expansion` 和非空 `--decision-note`。原子接纳会把 Attempt/Task 置为 `worker_completed`，记录稳定的变更/扩展 SHA-256，并锁定预计路径、实际变更路径及与它们重叠的 `sharedLocks`。`resume` 会复核 adopted commit、branch、实际 diff、摘要和全部锁，只复用本次精确批准的扩展；证据漂移会保持 Stage 暂停。恢复不代表 Review、集成或 Run 完成。
+
+## 查看中断和恢复条件
+
+`bridge status <run-id>` 先显示进度和暂停原因，再列出任务详情。`--json` 中的 `runs[i]` 提供下列字段。
+
+| 字段 | 含义 |
+|---|---|
+| `progress` | 任务与阶段总数、已合并任务数、已产出待检查数、已批准待合并数、完成阶段数。只有合并才计入完成 |
+| `pauseId`、`pausedReason` | 唯一活动暂停记录的 ID 和原因。已恢复的历史事件不会产生恢复建议 |
+| `resume` | 包含 `recoverable`、`requiredApprovalType`、`decisionId`、`pendingApprovals`、`requiresRealProjectAuthorization` 和 `requiresDecisionNote`。无唯一活动暂停时为 `null` |
+| `nextAction` | 仅在无需单独批准且可安全提示时给出命令。不会代替用户批准决策或授权真实项目 |
+
+逐任务审查服务不可用时，Bridge 保留已提交的成果和路径锁。先恢复审查服务，再核对暂停记录和 `review_retry` 决策。确认后使用 `bridge resume <run-id> --confirm-pause <pause-id> --approve <decision-id>`，真实项目另需 `--allow-real-project`。旧版记录可能显示 `run_budget`，仍按原记录处理。审查服务故障不需要提高 Token 预算。
+
+重试前，CLI 会核对上次送审的提交、分支和工作树。若报告 `review_retry_worktree_dirty`，先在对应 worktree 中执行 `git status --short --untracked-files=all`，核实是否有需要保留的改动。若报告 `review_retry_branch_drift` 或 `review_retry_commit_drift`，检查 `git branch --show-current` 与 `git rev-parse HEAD`，对照原送审记录。检查未通过时，CLI 不消耗本次审批，也不会擅自清理用户文件。恢复调度时会再次核对同一份证据。
 
 ## 只读状态台
 

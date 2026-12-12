@@ -702,16 +702,17 @@ describe('PiRpcWorker', () => {
     });
 
     it('CANCEL-02 aborts a controlled process tree and waits for exit', async () => {
-      const pidFile = path.join(tmpDir, `child-${Date.now()}.txt`);
       const controller = new AbortController();
       const runner = new RealProcessRunner();
       let parentPid: number | null = null;
       const script = [
         'const { spawn } = require("node:child_process");',
-        'const fs = require("node:fs");',
-        'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });',
-        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
-        'setInterval(() => {}, 1000);',
+        // On POSIX, keep the parent alive until Node reaps the child. A container's
+        // PID 1 may leave orphans as zombies, which still answer kill(pid, 0).
+        // Only the runner signals the child, so parent-only cancellation still fails.
+        'process.on("SIGTERM", () => {});',
+        'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore" });',
+        'child.on("spawn", () => console.log(child.pid));',
       ].join('');
 
       const running = runner.run({
@@ -722,14 +723,17 @@ describe('PiRpcWorker', () => {
         signal: controller.signal,
         onSpawn(pid) {
           parentPid = pid;
-          setTimeout(() => controller.abort(), 250);
+        },
+        onStdoutChunk(_chunk, stdout) {
+          if (stdout.includes("\n")) controller.abort();
         },
       });
 
       const result = await running;
-      const childPid = Number(readFileSync(pidFile, 'utf-8'));
+      const childPid = Number(result.stdout.trim());
 
       expect(result.aborted).toBe(true);
+      expect(childPid).toBeGreaterThan(0);
       expect(result.pid).toBe(parentPid);
       expect(parentPid == null ? false : isAlive(parentPid)).toBe(false);
       expect(isAlive(childPid)).toBe(false);

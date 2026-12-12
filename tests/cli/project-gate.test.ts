@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { approveCommand } from '../../src/cli/commands/approve.js';
 import { resumeCommand } from '../../src/cli/commands/resume.js';
 import { submitCommand } from '../../src/cli/commands/submit.js';
@@ -42,6 +45,25 @@ describe('Real project gate', () => {
 
     const result2 = validateRealProjectExecution('D:\\real-project\\src', false);
     expect(result2.allowed).toBe(false);
+  });
+
+  it.each(['/workspace/customer.brainctl-dev', '/workspace/x.brainctl-dev/demo',
+    '/workspace/.brainctl-dev/../checkout', 'D:/project/.brainctl-dev/demo/../../real'])(
+    'requires real project authorization for %s', project => {
+      expect(validateRealProjectExecution(project, false).allowed).toBe(false);
+    });
+
+  it('requires authorization if a demo directory points to an external checkout', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bridge-gate-'));
+    try {
+      const checkout = join(root, 'checkout');
+      const alias = join(root, '.brainctl-dev', 'link');
+      mkdirSync(checkout);
+      mkdirSync(join(root, '.brainctl-dev'));
+      symlinkSync(checkout, alias, 'junction');
+      expect(validateRealProjectExecution(alias, false).allowed).toBe(false);
+      expect(validateRealProjectExecution(alias, true).allowed).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
   });
 
   it('exposes the real project gate on all real execution entrypoints', () => {

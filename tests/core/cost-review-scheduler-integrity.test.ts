@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CORRECT_DAG,
   setupBenchmark,
@@ -66,10 +66,10 @@ describe('cost and final-review scheduler integrity', () => {
     }
   });
 
-  it('keeps worker_completed and pauses instead of creating rework when the reviewer process fails', async () => {
-    const ctx = await setupBenchmark([CORRECT_DAG[0]], 1, 'reviewer-unavailable');
+  it('holds the worker locks across reviewer failure and resumes review without a second worker', async () => {
+    const ctx = await setupBenchmark([CORRECT_DAG[0]], 1, 'reviewer-unavailable', { piDelayMs: 0, codexDelayMs: 0 });
     try {
-      ctx.codexRunner.run = async () => ({
+      vi.spyOn(ctx.codexRunner, 'run').mockResolvedValueOnce({
         stdout: '', stderr: 'test-only reviewer failure', exitCode: 9, durationMs: 2,
       });
 
@@ -81,6 +81,55 @@ describe('cost and final-review scheduler integrity', () => {
       expect((await ctx.store.getStage(ctx.stageId))?.status).toBe('paused');
       const [review] = await ctx.store.listReviewsByAttempt(attempt.id);
       expect(review).toMatchObject({ status: 'failed', reviewerUnavailable: true, errorCategory: 'nonzero_exit', exitCode: 9 });
+      expect(await ctx.store.getActiveLocksForRun(ctx.runId)).toMatchObject([{ taskId: attempt.taskId, status: 'locked' }]);
+      const pause = await ctx.store.getActivePauseForStage(ctx.stageId);
+      expect(pause).toMatchObject({
+        reasonCode: 'reviewer_unavailable', category: 'reviewer', requiredApprovalType: 'review_retry',
+      });
+      expect((await ctx.store.getApprovalDecision(pause!.decisionId!))?.decisionType).toBe('review_retry');
+      expect(await ctx.store.resolveStagePause({
+        pauseId: pause!.id, stageId: ctx.stageId, approvalDecisionId: pause!.decisionId,
+        resolutionNote: 'An unapproved retry cannot resume the stage',
+      })).toBe(false);
+      expect(await ctx.store.updateApprovalDecisionStatus(pause!.decisionId!, 'approved', new Date().toISOString())).toBe(true);
+      expect(await ctx.store.resolveStagePause({
+        pauseId: pause!.id, stageId: ctx.stageId, approvalDecisionId: pause!.decisionId,
+        resolutionNote: 'Synthetic reviewer is available again',
+      })).toBe(true);
+      await ctx.scheduler.startRun(ctx.runId);
+      expect(ctx.piRunner.calls).toBe(1);
+      expect(await ctx.store.getRun(ctx.runId)).toMatchObject({ status: 'completed' });
+      expect(await ctx.store.listAttempts(attempt.taskId)).toMatchObject([{ id: attempt.id, status: 'approved' }]);
+      expect(await ctx.store.getActiveLocksForRun(ctx.runId)).toHaveLength(0);
+    } finally {
+      await teardownBenchmark(ctx);
+    }
+  });
+
+  it('retries a transient lock release error without repeating approved work', async () => {
+    const ctx = await setupBenchmark([CORRECT_DAG[0]], 1, 'lock-release', { piDelayMs: 0, codexDelayMs: 0 });
+    try {
+      const release = vi.spyOn(ctx.store, 'releasePathLock').mockRejectedValueOnce(new Error('busy'));
+      await ctx.scheduler.startRun(ctx.runId);
+      expect(release).toHaveBeenCalledTimes(2);
+      expect(await ctx.store.getActiveLocksForRun(ctx.runId)).toHaveLength(0);
+      expect(await ctx.store.getRun(ctx.runId)).toMatchObject({ status: 'completed' });
+      expect(ctx.piRunner.calls).toBe(1);
+    } finally {
+      await teardownBenchmark(ctx);
+    }
+  });
+
+  it('blocks integration on persistent lock release failure without losing the approval', async () => {
+    const ctx = await setupBenchmark([CORRECT_DAG[0]], 1, 'lock-stuck', { piDelayMs: 0, codexDelayMs: 0 });
+    try {
+      vi.spyOn(ctx.store, 'releasePathLock').mockResolvedValue(false);
+      await ctx.scheduler.startRun(ctx.runId);
+      expect(await ctx.store.getActivePauseForStage(ctx.stageId)).toMatchObject({ reasonCode: 'exec_task_pool_rejection' });
+      expect(await ctx.store.getLatestAttempt(CORRECT_DAG[0].taskId)).toMatchObject({ status: 'approved' });
+      expect(await ctx.store.listIntegrationBatches(ctx.stageId)).toHaveLength(0);
+      expect(await ctx.store.getActiveLocksForRun(ctx.runId)).toHaveLength(1);
+      expect(ctx.piRunner.calls).toBe(1);
     } finally {
       await teardownBenchmark(ctx);
     }

@@ -1,241 +1,150 @@
-// ── Auto evidence-based adoption (task 02B) ───────────────────────────────
-// When Pi committed in the worktree but its WorkerResult/commitHash was lost,
-// `autoAdoptVerifiableCommitEvidence` must verify the worktree HEAD commit and
-// adopt it automatically (equivalent to `recover attempt --commit <HEAD>`
-// without the human typing the command). Without a verifiable commit it must
-// fail closed and never fake Pi completion.
-//
-// Zero real Pi/Codex/network: the "Pi commit" is created directly with git in
-// a disposable worktree. Everything runs on fake/disposable data only.
-
-import { describe, it, expect, afterEach } from 'vitest';
-import { execSync } from 'node:child_process';
+// Real Git and SQLite evidence, disposable project, no Pi or Codex process.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { SqliteStateStore } from '../../src/state/sqlite-store.js';
-import { SqliteMigrationRunner } from '../../src/state/sqlite-migration-runner.js';
 import { autoAdoptVerifiableCommitEvidence } from '../../src/cli/commands/recover.js';
-import { makeRecoveryGitRepo, makeRecoveryStore, teardownRecovery, uid } from '../acceptance/helpers/recovery-fixtures.js';
-import type { StructuredTaskSpec } from '../../src/types/m2-types.js';
+import {
+  makeRecoveryGitRepo, makeRecoveryStore, makeRecoveryTaskSpec, teardownRecovery,
+} from '../acceptance/helpers/recovery-fixtures.js';
 
 const teardowns: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
-  const pending = teardowns.splice(0);
-  for (const t of pending.reverse()) { try { await t(); } catch { /* ignore */ } }
+  for (const teardown of teardowns.splice(0)) await teardown();
 });
 
-/** Give the repo a task quality gate so `autoAdoptVerifiableCommitEvidence`
- *  runs the same gates `recover attempt --commit` would (identical validation).
- *  Commits the config so the worktree stays clean afterwards. */
-function writeTaskGate(projectRoot: string): void {
-  const dir = path.join(projectRoot, '.brainctl');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, 'project.json'), JSON.stringify({
-    schemaVersion: 1,
-    projectId: 'auto-adopt-test',
-    projectRoot: '.',
-    defaultBaseBranch: 'main',
+async function makeCandidate(gate = 'process.exit(0)', attemptStatus: 'running' | 'worker_completed' = 'running') {
+  const { tmp, projectRoot } = makeRecoveryGitRepo();
+  const store = await makeRecoveryStore(tmp);
+  teardowns.push(() => teardownRecovery({ tmp, store }));
+  function git(...args: string[]) {
+    return execFileSync('git', args, { cwd: projectRoot, encoding: 'utf-8', stdio: 'pipe' }).trim();
+  }
+  function commit(file = 'src/result.ts') {
+    const target = path.join(projectRoot, file);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, 'export const result = 1;\n');
+    git('add', '--', file);
+    git('commit', '-qm', 'candidate');
+    return git('rev-parse', 'HEAD');
+  }
+
+  mkdirSync(path.join(projectRoot, '.brainctl'), { recursive: true });
+  writeFileSync(path.join(projectRoot, '.brainctl/project.json'), JSON.stringify({
+    schemaVersion: 1, projectId: 'recovery-test', projectRoot: '.', defaultBaseBranch: 'main',
     allowedPaths: ['src/', 'docs/'],
     qualityGates: {
-      task: [{ name: 'noop', command: 'node', args: ['-e', 'process.exit(0)'], timeoutMs: 5000 }],
+      task: [{ name: 'verify', command: 'node', args: ['-e', gate], timeoutMs: 5000 }],
       stage: [],
     },
-  }, null, 2), 'utf-8');
-  execSync('git add -A', { cwd: projectRoot, stdio: 'pipe' });
-  execSync('git commit -qm "add task quality gate"', { cwd: projectRoot, stdio: 'pipe' });
+  }));
+  git('add', '.brainctl/project.json');
+  git('commit', '-qm', 'add task quality gate');
+
+  const now = new Date().toISOString();
+  await store.createRun({
+    id: 'r', projectId: 'p', projectRoot, requestText: 'recover', status: 'running', createdAt: now, updatedAt: now,
+  });
+  await store.createStage({ id: 's', runId: 'r', stageNumber: 1, title: 'S1', status: 'running' });
+  await store.createTask({
+    id: 't', runId: 'r', title: 'T1', status: 'running', createdAt: now, updatedAt: now,
+    specJson: makeRecoveryTaskSpec('t', 1, 'src/result.ts'),
+  });
+  await store.createAttempt({ id: 'a', taskId: 't', stageId: 's', attemptNumber: 1, status: attemptStatus });
+  await store.updateAttemptResult('a', { worktreePath: projectRoot, branchName: 'main' });
+  await store.recordAttemptProvenance({
+    attemptId: 'a', runId: 'r', stageId: 's', taskId: 't', baseCommit: git('rev-parse', 'HEAD'),
+    expectedBranch: 'main', expectedWorktree: projectRoot,
+    taskPacketHash: 'a'.repeat(64), implementationPromptHash: 'b'.repeat(64),
+    workerId: 'bc-auto', sessionId: 'r:a',
+  });
+
+  const auto = () => autoAdoptVerifiableCommitEvidence({ store, attemptId: 'a', projectRoot });
+  async function manual(sha: string, ...options: string[]) {
+    // Commander retains parsed flags. Exercise each approval with a fresh command.
+    vi.resetModules();
+    const { recoverCommand } = await import('../../src/cli/commands/recover.js');
+    return recoverCommand.parseAsync([
+      'attempt', 'a', '--commit', sha, '--db', store.getPath(), ...options,
+    ], { from: 'user' });
+  }
+  async function expectUnchanged() {
+    expect(await store.getAttempt('a')).toMatchObject({ status: attemptStatus, adoptedCommit: null });
+    expect(await store.getActivePauseForStage('s')).toBeNull();
+    expect(await store.getActiveLocksForRun('r')).toHaveLength(0);
+    expect(await store.listActualPathClaims('s')).toHaveLength(0);
+    expect(await store.listEvents('r', 'recovery_adopted')).toHaveLength(0);
+  }
+  return { store, projectRoot, commit, auto, manual, expectUnchanged };
 }
 
-function makeTaskSpec(taskId: string, file: string): StructuredTaskSpec {
-  return {
-    taskId, stageNumber: 1,
-    title: `Auto recovery ${taskId}`,
-    goal: `Write ${file}`,
-    dependencies: [],
-    estimatedWritePaths: [file],
-    allowedPaths: [path.dirname(file) + '/'],
-    forbiddenPaths: [],
-    contextFiles: [],
-    acceptanceChecks: ['noop'],
-    allowedCommands: ['node -e process.exit(0)'],
-    riskLevel: 'low',
-    productDecisionsLocked: true,
-    expectedOutputs: [file],
-    heavyCommandSlotsRequired: 0,
-    timeoutSeconds: 60,
-  };
-}
-
-describe('autoAdoptVerifiableCommitEvidence', () => {
-  it('auto-adopts a verifiable worktree HEAD commit when WorkerResult is missing', async () => {
-    const { tmp, projectRoot } = makeRecoveryGitRepo();
-    writeTaskGate(projectRoot);
-    const store = await makeRecoveryStore(tmp);
-    teardowns.push(() => teardownRecovery({ tmp, store }));
-
-    const runId = uid('auto-adopt');
-    const stageId = runId + '-s1';
-    const taskId = runId + '-t1';
-    const attemptId = runId + '-a1';
-    const file = 'src/auto_adopt.ts';
-    const now = new Date().toISOString();
-
-    await store.createRun({ id: runId, projectId: 'p', projectRoot, requestText: 'auto', status: 'running', createdAt: now, updatedAt: now });
-    await store.createStage({ id: stageId, runId, stageNumber: 1, title: 'S1', status: 'running' });
-    const spec = makeTaskSpec(taskId, file);
-    await store.createTask({ id: taskId, runId, title: 'T1', status: 'running', specJson: spec, createdAt: now, updatedAt: now });
-    await store.createAttempt({ id: attemptId, taskId, stageId, attemptNumber: 1, status: 'running' });
-    // No workerResultJson — this is the "Pi committed but result lost" case.
-    await store.updateAttemptResult(attemptId, { worktreePath: projectRoot, branchName: 'main' });
-
-    // Provenance must match the actual worktree/branch/base.
-    const baseCommit = execSync('git rev-parse HEAD', { cwd: projectRoot, encoding: 'utf-8' }).trim();
-    await store.recordAttemptProvenance({
-      attemptId, runId, stageId, taskId, baseCommit,
-      expectedBranch: 'main', expectedWorktree: projectRoot,
-      taskPacketHash: 'a'.repeat(64), implementationPromptHash: 'b'.repeat(64),
-      workerId: 'bc-auto', sessionId: `${runId}:${attemptId}`,
-    });
-
-    // "Pi" commits in the worktree (a real, verifiable new commit).
-    mkdirSync(path.dirname(path.join(projectRoot, file)), { recursive: true });
-    writeFileSync(path.join(projectRoot, file), 'export const autoAdopted = 1;\n', 'utf-8');
-    execSync(`git add ${file}`, { cwd: projectRoot, stdio: 'pipe' });
-    execSync('git commit -qm "auto-adoption pi commit"', { cwd: projectRoot, stdio: 'pipe' });
-    const headCommit = execSync('git rev-parse HEAD', { cwd: projectRoot, encoding: 'utf-8' }).trim();
-
-    const outcome = await autoAdoptVerifiableCommitEvidence({ store, attemptId, projectRoot });
-
-    expect(outcome.adopted).toBe(true);
-    expect(outcome.commit).toBe(headCommit);
+describe('recovery from worktree evidence', () => {
+  it('auto-adopts a verifiable HEAD with no WorkerResult and pauses for review', async () => {
+    const { store, commit, auto } = await makeCandidate();
+    const head = commit();
+    const outcome = await auto();
+    expect(outcome).toMatchObject({ adopted: true, commit: head });
     expect(outcome.pauseId).toBeTruthy();
-    const attempt = await store.getAttempt(attemptId);
+    const attempt = await store.getAttempt('a');
     expect(attempt).toMatchObject({
-      status: 'worker_completed',
-      resultSource: 'worker_auto_recovery',
-      adoptedCommit: headCommit,
+      status: 'worker_completed', resultSource: 'worker_auto_recovery', adoptedCommit: head,
     });
-    const parsed = attempt ? JSON.parse(attempt.workerResultJson!) as { commitHash?: string } : null;
-    expect(parsed?.commitHash).toBe(headCommit);
-    expect(await store.getTask(taskId)).toMatchObject({ status: 'worker_completed' });
-    expect(await store.getStage(stageId)).toMatchObject({ status: 'paused' });
-    expect(await store.getActivePauseForStage(stageId)).toMatchObject({ reasonCode: 'recovery_adopted' });
+    expect(JSON.parse(attempt!.workerResultJson!)).toMatchObject({
+      commitHash: head, checks: [{ name: 'verify', status: 'passed' }], risks: [],
+    });
+    expect(await store.getTask('t')).toMatchObject({ status: 'worker_completed' });
+    expect(await store.getStage('s')).toMatchObject({ status: 'paused' });
+    expect(await store.getActivePauseForStage('s')).toMatchObject({ id: outcome.pauseId, reasonCode: 'recovery_adopted' });
+    expect(await auto()).toEqual({ adopted: false, reason: 'worker result already present' });
+    expect(await store.listEvents('r', 'recovery_adopted')).toHaveLength(1);
   });
 
-  it('fails closed when the worktree HEAD is the base commit (Pi never committed)', async () => {
-    const { tmp, projectRoot } = makeRecoveryGitRepo();
-    const store = await makeRecoveryStore(tmp);
-    teardowns.push(() => teardownRecovery({ tmp, store }));
-
-    const runId = uid('auto-noop');
-    const stageId = runId + '-s1';
-    const taskId = runId + '-t1';
-    const attemptId = runId + '-a1';
-    const file = 'src/auto_noop.ts';
-    const now = new Date().toISOString();
-
-    await store.createRun({ id: runId, projectId: 'p', projectRoot, requestText: 'auto', status: 'running', createdAt: now, updatedAt: now });
-    await store.createStage({ id: stageId, runId, stageNumber: 1, title: 'S1', status: 'running' });
-    const spec = makeTaskSpec(taskId, file);
-    await store.createTask({ id: taskId, runId, title: 'T1', status: 'running', specJson: spec, createdAt: now, updatedAt: now });
-    await store.createAttempt({ id: attemptId, taskId, stageId, attemptNumber: 1, status: 'worker_completed' });
-    await store.updateAttemptResult(attemptId, { worktreePath: projectRoot, branchName: 'main' });
-
-    const baseCommit = execSync('git rev-parse HEAD', { cwd: projectRoot, encoding: 'utf-8' }).trim();
-    await store.recordAttemptProvenance({
-      attemptId, runId, stageId, taskId, baseCommit,
-      expectedBranch: 'main', expectedWorktree: projectRoot,
-      taskPacketHash: 'a'.repeat(64), implementationPromptHash: 'b'.repeat(64),
-      workerId: 'bc-auto', sessionId: `${runId}:${attemptId}`,
-    });
-
-    // No commit made: worktree HEAD == base commit → no verifiable new commit.
-    const outcome = await autoAdoptVerifiableCommitEvidence({ store, attemptId, projectRoot });
-
-    expect(outcome.adopted).toBe(false);
-    expect(outcome.reason).toBeTruthy();
-    // Nothing adopted: attempt unchanged, no pause, no adopted commit.
-    expect(await store.getAttempt(attemptId)).toMatchObject({ status: 'worker_completed', adoptedCommit: null });
-    expect(await store.getActivePauseForStage(stageId)).toBeNull();
-    expect(await store.getActiveLocksForRun(runId)).toHaveLength(0);
+  it('rejects HEAD at the stage base', async () => {
+    const { auto, expectUnchanged } = await makeCandidate(undefined, 'worker_completed');
+    expect(await auto()).toMatchObject({ adopted: false, reason: expect.stringContaining('no diff') });
+    await expectUnchanged();
   });
 
-  it('fails closed when the worktree is dirty (unverifiable evidence)', async () => {
-    const { tmp, projectRoot } = makeRecoveryGitRepo();
-    const store = await makeRecoveryStore(tmp);
-    teardowns.push(() => teardownRecovery({ tmp, store }));
-
-    const runId = uid('auto-dirty');
-    const stageId = runId + '-s1';
-    const taskId = runId + '-t1';
-    const attemptId = runId + '-a1';
-    const file = 'src/auto_dirty.ts';
-    const now = new Date().toISOString();
-
-    await store.createRun({ id: runId, projectId: 'p', projectRoot, requestText: 'auto', status: 'running', createdAt: now, updatedAt: now });
-    await store.createStage({ id: stageId, runId, stageNumber: 1, title: 'S1', status: 'running' });
-    const spec = makeTaskSpec(taskId, file);
-    await store.createTask({ id: taskId, runId, title: 'T1', status: 'running', specJson: spec, createdAt: now, updatedAt: now });
-    await store.createAttempt({ id: attemptId, taskId, stageId, attemptNumber: 1, status: 'running' });
-    await store.updateAttemptResult(attemptId, { worktreePath: projectRoot, branchName: 'main' });
-
-    const baseCommit = execSync('git rev-parse HEAD', { cwd: projectRoot, encoding: 'utf-8' }).trim();
-    await store.recordAttemptProvenance({
-      attemptId, runId, stageId, taskId, baseCommit,
-      expectedBranch: 'main', expectedWorktree: projectRoot,
-      taskPacketHash: 'a'.repeat(64), implementationPromptHash: 'b'.repeat(64),
-      workerId: 'bc-auto', sessionId: `${runId}:${attemptId}`,
-    });
-
-    // Pi committed, but left the worktree dirty (untracked file) → not verifiable.
-    writeFileSync(path.join(projectRoot, file), 'export const dirty = 1;\n', 'utf-8');
-    execSync(`git add ${file}`, { cwd: projectRoot, stdio: 'pipe' });
-    execSync('git commit -qm "auto dirty pi commit"', { cwd: projectRoot, stdio: 'pipe' });
-    writeFileSync(path.join(projectRoot, 'untracked.txt'), 'residue\n', 'utf-8');
-
-    const outcome = await autoAdoptVerifiableCommitEvidence({ store, attemptId, projectRoot });
-
-    expect(outcome.adopted).toBe(false);
-    expect(outcome.reason).toContain('not clean');
-    expect(await store.getAttempt(attemptId)).toMatchObject({ status: 'running', adoptedCommit: null });
+  it('rejects dirty worktrees before running the gate', async () => {
+    const { projectRoot, commit, auto, expectUnchanged } = await makeCandidate('process.exit(1)');
+    commit();
+    writeFileSync(path.join(projectRoot, 'untracked.txt'), 'residue\n');
+    expect(await auto()).toMatchObject({ adopted: false, reason: expect.stringContaining('not clean') });
+    await expectUnchanged();
   });
 
-  it('never auto-approves a scope expansion beyond the frozen TaskSpec', async () => {
-    const { tmp, projectRoot } = makeRecoveryGitRepo();
-    const store = await makeRecoveryStore(tmp);
-    teardowns.push(() => teardownRecovery({ tmp, store }));
+  it('requires explicit manual approval to expand a frozen TaskSpec within the project scope', async () => {
+    const { store, commit, auto, manual, expectUnchanged } = await makeCandidate();
+    const head = commit('docs/extra.md');
+    expect(await auto()).toMatchObject({ adopted: false, reason: expect.stringContaining('expands frozen TaskSpec') });
+    await expect(manual(head)).rejects.toThrow('expands frozen TaskSpec');
+    await expect(manual(head, '--decision-note', 'include docs')).rejects.toThrow('expands frozen TaskSpec');
+    await expect(manual(head, '--allow-scope-expansion')).rejects.toThrow('requires --decision-note');
+    await expectUnchanged();
 
-    const runId = uid('auto-scope');
-    const stageId = runId + '-s1';
-    const taskId = runId + '-t1';
-    const attemptId = runId + '-a1';
-    const now = new Date().toISOString();
-
-    await store.createRun({ id: runId, projectId: 'p', projectRoot, requestText: 'auto', status: 'running', createdAt: now, updatedAt: now });
-    await store.createStage({ id: stageId, runId, stageNumber: 1, title: 'S1', status: 'running' });
-    // Allowed paths are src/ only; the "Pi" commit touches docs/ → scope expansion.
-    const spec = makeTaskSpec(taskId, 'src/only.ts');
-    await store.createTask({ id: taskId, runId, title: 'T1', status: 'running', specJson: spec, createdAt: now, updatedAt: now });
-    await store.createAttempt({ id: attemptId, taskId, stageId, attemptNumber: 1, status: 'running' });
-    await store.updateAttemptResult(attemptId, { worktreePath: projectRoot, branchName: 'main' });
-
-    const baseCommit = execSync('git rev-parse HEAD', { cwd: projectRoot, encoding: 'utf-8' }).trim();
-    await store.recordAttemptProvenance({
-      attemptId, runId, stageId, taskId, baseCommit,
-      expectedBranch: 'main', expectedWorktree: projectRoot,
-      taskPacketHash: 'a'.repeat(64), implementationPromptHash: 'b'.repeat(64),
-      workerId: 'bc-auto', sessionId: `${runId}:${attemptId}`,
+    await manual(head, '--allow-scope-expansion', '--decision-note', '  include docs  ');
+    const attempt = await store.getAttempt('a');
+    expect(attempt).toMatchObject({ status: 'worker_completed', resultSource: 'manual', adoptedCommit: head });
+    expect(JSON.parse(attempt!.workerResultJson!)).toMatchObject({ risks: ['scope_expansion_approved'] });
+    const [event] = await store.listEvents('r', 'recovery_adopted');
+    expect(JSON.parse(event.eventDataJson!)).toMatchObject({
+      decision: { type: 'scope_expansion', note: 'include docs', expandedFileCount: 1 },
     });
+  });
 
-    mkdirSync(path.join(projectRoot, 'docs'), { recursive: true });
-    writeFileSync(path.join(projectRoot, 'docs', 'extra.md'), '# out of scope\n', 'utf-8');
-    execSync('git add docs/extra.md', { cwd: projectRoot, stdio: 'pipe' });
-    execSync('git commit -qm "auto scope pi commit"', { cwd: projectRoot, stdio: 'pipe' });
+  it('leaves state untouched when either recovery path fails the quality gate', async () => {
+    const { auto, manual, commit, expectUnchanged } = await makeCandidate('process.exit(1)');
+    const head = commit();
+    expect(await auto()).toMatchObject({ adopted: false, reason: expect.stringContaining('task quality gates failed') });
+    await expect(manual(head)).rejects.toThrow('task quality gates failed');
+    await expectUnchanged();
+  });
 
-    const outcome = await autoAdoptVerifiableCommitEvidence({ store, attemptId, projectRoot });
-
-    expect(outcome.adopted).toBe(false);
-    expect(outcome.reason).toMatch(/scope|expands|frozen|not/i);
-    expect(await store.getAttempt(attemptId)).toMatchObject({ status: 'running', adoptedCommit: null });
+  it('rechecks the worktree after a successful but mutating gate', async () => {
+    const { auto, commit, expectUnchanged } = await makeCandidate("require('node:fs').writeFileSync('stray.txt', 'oops')");
+    commit();
+    expect(await auto()).toMatchObject({ adopted: false, reason: expect.stringContaining('quality gates modified') });
+    await expectUnchanged();
   });
 });

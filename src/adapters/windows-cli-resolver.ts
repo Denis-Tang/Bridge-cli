@@ -50,7 +50,8 @@ export function resolveWindowsCliCommand(
     const matches = [...content.matchAll(/%dp0%\\([^"\r\n]*node_modules\\[^"\r\n]+)/gi)];
     const relativeEntry = matches.at(-1)?.[1];
     if (!relativeEntry) return { command, args, source: 'unchanged' };
-    const entry = resolve(shim, '..', relativeEntry);
+    // The shim uses Windows separators even when inspected on a POSIX host.
+    const entry = resolve(shim, '..', relativeEntry.replaceAll('\\', '/'));
     if (!existsSync(entry)) return { command, args, source: 'unchanged' };
     return { command: process.execPath, args: [entry, ...args], source: 'npm-shim' };
   } catch {

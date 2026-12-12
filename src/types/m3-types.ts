@@ -132,6 +132,25 @@ export interface SystemSnapshot {
   degradeReason?: string;
 }
 
+/** Current task states are mutually exclusive. Retried attempts do not add tasks. */
+export interface RunProgressSnapshot {
+  totalTasks: number;
+  mergedTasks: number;
+  workerCompletedTasks: number;
+  approvedTasks: number;
+  totalStages: number;
+  completedStages: number;
+}
+
+export interface ResumeSnapshot {
+  recoverable: boolean;
+  requiredApprovalType: string | null;
+  decisionId: string | null;
+  pendingApprovals: number;
+  requiresRealProjectAuthorization: boolean;
+  requiresDecisionNote: boolean;
+}
+
 export interface RunSnapshot {
   id: string;
   projectRoot: string;
@@ -140,7 +159,10 @@ export interface RunSnapshot {
   createdAt: string;
   finishedAt: string | null;
   stages: StageSnapshot[];
+  progress: RunProgressSnapshot;
+  pauseId: string | null;
   pausedReason: string | null;
+  resume: ResumeSnapshot | null;
   nextAction: string | null;
   /**
    * Call quota, NOT money — unitless by design (no currency field). See

@@ -4,7 +4,7 @@
 // use adjustable delays to simulate realistic Pi/Codex latency.
 
 import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteStateStore } from '../../src/state/sqlite-store.js';
@@ -543,50 +543,49 @@ export async function runRepeated(
 }
 
 // ══════════════════════════════════════════════════════════════
-// Sequential baseline runner
+// Synthetic scheduling baselines
 // ══════════════════════════════════════════════════════════════
 
-export async function runSequentialBaseline(dag: TaskDef[]): Promise<{
-  ctx: BenchmarkContext;
-  wallMs: number;
-  piCalls: number;
-  codexCalls: number;
-}> {
-  const ctx = await setupBenchmark(dag, 1, `seq-${Date.now()}`);
-  const start = Date.now();
+export async function runSchedulingBaseline(
+  dag: TaskDef[],
+  options: { maxParallel: number; executionMode: ExecutionMode; piDelayMs?: number; codexDelayMs?: number },
+) {
+  const { maxParallel, ...config } = options;
+  const ctx = await setupBenchmark(dag, maxParallel, `${config.executionMode}-${maxParallel}-${Date.now()}`, config);
   try {
+    const start = performance.now();
     await ctx.scheduler.startRun(ctx.runId);
-    const wallMs = Date.now() - start;
+    const wallMs = performance.now() - start;
+
+    // startRun can resolve even when execution pauses or fails. Only measure
+    // successful runs, verifying the committed target tree outside the timer.
+    const { expect } = await import('vitest');
+    const { store, runId, stageId, projectRoot } = ctx;
+    expect(await store.getRun(runId)).toMatchObject({ status: 'completed' });
+    expect(await store.getStage(stageId)).toMatchObject({ status: 'completed' });
+    expect(await store.listIntegrationBatches(stageId)).toMatchObject([{
+      status: 'completed', reviewCoverageStatus: 'complete',
+    }]);
+    const tasks = await store.listTasks(runId);
+    expect(tasks).toHaveLength(dag.length);
+    for (const { taskId, file } of dag) {
+      expect(tasks.find(task => task.id === taskId), taskId).toMatchObject({ status: 'merged' });
+      const content = execFileSync('git', ['show', `main:${file}`], { cwd: projectRoot, encoding: 'utf8' });
+      expect(content.replaceAll('\r\n', '\n'), file).toBe(taskContent(taskId));
+    }
     return { ctx, wallMs, piCalls: ctx.piRunner.calls, codexCalls: ctx.codexRunner.calls };
-  } catch {
-    const wallMs = Date.now() - start;
-    return { ctx, wallMs, piCalls: ctx.piRunner.calls, codexCalls: ctx.codexRunner.calls };
+  } catch (error) {
+    await teardownBenchmark(ctx);
+    throw error;
   }
 }
 
-export async function runOrchestratedBaseline(
-  dag: TaskDef[],
-  maxParallel: number,
-  piDelayMs?: number,
-  codexDelayMs?: number,
-): Promise<{
-  ctx: BenchmarkContext;
-  wallMs: number;
-  piCalls: number;
-  codexCalls: number;
-}> {
-  const ctx = await setupBenchmark(dag, maxParallel, `orch-${Date.now()}`, {
-    piDelayMs,
-    codexDelayMs,
-    executionMode: 'token-efficient',
-  });
-  const start = Date.now();
-  try {
-    await ctx.scheduler.startRun(ctx.runId);
-    const wallMs = Date.now() - start;
-    return { ctx, wallMs, piCalls: ctx.piRunner.calls, codexCalls: ctx.codexRunner.calls };
-  } catch {
-    const wallMs = Date.now() - start;
-    return { ctx, wallMs, piCalls: ctx.piRunner.calls, codexCalls: ctx.codexRunner.calls };
-  }
+export function runSequentialBaseline(dag: TaskDef[]) {
+  return runSchedulingBaseline(dag, { maxParallel: 1, executionMode: 'default' });
+}
+
+export function runOrchestratedBaseline(
+  dag: TaskDef[], maxParallel: number, piDelayMs?: number, codexDelayMs?: number,
+) {
+  return runSchedulingBaseline(dag, { maxParallel, executionMode: 'token-efficient', piDelayMs, codexDelayMs });
 }

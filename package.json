@@ -12,15 +12,28 @@
     "url": "https://github.com/Denis-Tang/Bridge-cli/issues"
   },
   "type": "module",
+  "files": [
+    "dist/**/*.js",
+    "dist/schemas/*.json",
+    "dist/state/migrations/sqlite/*.sql"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "postbuild": "node scripts/copy-sql-migrations.mjs",
     "test": "vitest run --pool=threads",
     "check": "npm run build && npm test",
+    "check:package": "node scripts/check-package.mjs",
+    "prepack": "npm run build",
+    "demo": "npm run build && node dist/cli/brainctl.js demo",
+    "demo:hello": "npm run build && node scripts/demo.mjs",
+    "bench": "npm test -- tests/core/06-token-efficient-mode.test.ts -t 06-BENCH",
+    "ab:compare": "node tools/validate-real-provider-ab-report.mjs",
+    "bridge": "node dist/cli/brainctl.js",
     "brainctl": "node dist/cli/brainctl.js"
   },
   "bin": {
-    "brainctl": "dist/cli/brainctl.js"
+    "brainctl": "dist/cli/brainctl.js",
+    "bridge": "dist/cli/brainctl.js"
   },
   "engines": {
     "node": ">=24.0.0 <25.0.0"

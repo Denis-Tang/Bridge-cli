@@ -1,15 +1,17 @@
 import { Command } from 'commander';
-import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readSqliteConfigFromEnv } from '../../state/sqlite-config.js';
 import { SqliteStateStore } from '../../state/sqlite-store.js';
-import { SqliteMigrationRunner } from '../../state/sqlite-migration-runner.js';
-import { PrivacyService } from '../../privacy/privacy-service.js';
+import type { RunRecord, StateQueryStore } from '../../state/state-store.js';
+import type { StageRecord } from '../../types/m2-types.js';
+import type { RunProgressSnapshot } from '../../types/m3-types.js';
 import { TERMINAL_RUN_STATUSES } from '../../core/state-machine.js';
-import { WindowsResourceSampler } from '../../core/resource-sampler.js';
-import type { ResourceSampler, ResourceSample, BudgetState } from '../../types/m3-types.js';
-import { computeBudget, deriveHardCap } from '../../types/m3-types.js';
-import { buildStatusSnapshot } from '../../core/status-snapshot.js';
+import { evaluateG1Approvals, isDisposableProject } from '../../core/decision-gate.js';
+import { createPlatformSampler } from '../../core/resource-sampler.js';
+import {
+  buildStatusSnapshot, displayExitReason, getPidState, readRunActions, readRunCost, readRunPause,
+  sampleSystem, summarizeProgress, tasksForStage,
+} from '../../core/status-snapshot.js';
 
 export const statusCommand = new Command('status')
   .description('查看当前运行状态')
@@ -27,35 +29,36 @@ export const statusCommand = new Command('status')
         console.log('='.repeat(50));
         console.log('  brainctl status');
         console.log('='.repeat(50));
-        console.log('  数据库文件尚未创建。运行以下命令初始化:');
-        console.log('    npm run brainctl -- db migrate --apply');
+        console.log(`  未找到状态库 ${config.path}`);
+        console.log('  检查 --project 或 --db 指向的路径。新项目可先运行 brainctl init 预览配置。');
         console.log('='.repeat(50));
       }
       return;
     }
 
     try {
-      const store = SqliteStateStore.create(config.path);
-
-      if (options?.json) {
-        // ── JSON mode: build full StatusSnapshot ──
-        const sampler = createSafeSampler();
-        const snapshot = await buildStatusSnapshot(
-          { store, sampler, userMaxParallel: 4, dbPath: config.path },
-          runId || null,
-        );
-        console.log(JSON.stringify(snapshot, null, 2));
-      } else if (runId) {
-        // ── Human mode: run detail with resource line ──
-        await showResourceLineSafely();
-        await showRunDetail(store, runId, config.path);
-      } else {
-        // ── Human mode: summary with resource line ──
-        await showResourceLineSafely();
-        await showSummary(store);
+      const store = SqliteStateStore.openReadonly(config.path);
+      try {
+        const sampler = createPlatformSampler();
+        if (options?.json) {
+          const snapshot = await buildStatusSnapshot({ store, sampler, userMaxParallel: 4, dbPath: config.path }, runId);
+          console.log(JSON.stringify(snapshot, null, 2));
+        } else {
+          console.log('  brainctl status · ' + config.path);
+          const system = await sampleSystem(sampler, 4);
+          if (system.degraded) {
+            console.log('  资源采样受限 · ' + system.degradeReason);
+          } else {
+            const { cpu, memory, piProcesses, budget } = system;
+            const available = budget.dispatchPaused ? `暂停 (${budget.pauseReason})` : budget.current;
+            console.log(`  CPU ${cpu.usagePercent.toFixed(0)}% · 内存 ${memory.usagePercent.toFixed(0)}% · Pi ${piProcesses.activeCount}/${piProcesses.hardCap} · 并发预算 ${available}`);
+          }
+          if (runId) await showRunDetail(store, runId, config.path);
+          else await showSummary(store);
+        }
+      } finally {
+        await store.close();
       }
-
-      await store.close();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (options?.json) {
@@ -71,100 +74,42 @@ export const statusCommand = new Command('status')
     }
   });
 
-// ── Safe resource line display ─────────────────────────────────────────
+function formatProgress(progress: RunProgressSnapshot): string {
+  const { mergedTasks, totalTasks, completedStages, totalStages, workerCompletedTasks, approvedTasks } = progress;
+  const parts = [`任务已合并 ${mergedTasks}/${totalTasks}`, `阶段已完成 ${completedStages}/${totalStages}`];
+  if (workerCompletedTasks) parts.push(`${workerCompletedTasks} 个任务已产出结果，待验证或审查`);
+  if (approvedTasks) parts.push(`${approvedTasks} 个任务已获批准，待合并`);
+  return parts.join(' · ');
+}
 
-async function showResourceLineSafely(): Promise<void> {
-  console.log('='.repeat(50));
-  console.log('  brainctl status');
-  console.log('='.repeat(50));
-
-  try {
-    const sampler = createSafeSampler();
-    const sample = await sampler.sample();
-    const hardCap = deriveHardCap(sample.cpu.cores);
-    const budget = computeBudget(sample, 4, hardCap);
-
-    const cpuStr = sample.cpu.usagePercent.toFixed(0) + '%';
-    const memStr = sample.memory.usagePercent.toFixed(0) + '%';
-    const piStr = sample.piCount + '/' + hardCap;
-    const budgetStr = budget.dispatchPaused
-      ? 'PAUSED' + (budget.pauseReason ? ' (' + budget.pauseReason + ')' : '')
-      : budget.current.toString();
-    const degradeMarker = sample.degraded ? ' [降级:' + (sample.degradeReason || 'unknown') + ']' : '';
-
-    console.log('  资源: CPU ' + cpuStr + ' | 内存 ' + memStr + ' | Pi ' + piStr + ' | 预算 ' + budgetStr + degradeMarker);
-    console.log('-'.repeat(50));
-  } catch (err) {
-    // Sampling failed → safe degrade, show minimal line
-    const errMsg = err instanceof Error ? err.message : String(err);
-    console.log('  资源: 采样失败 (budget=1) [' + errMsg.substring(0, 50) + ']');
-    console.log('-'.repeat(50));
+function pauseReason(code: string): string {
+  switch (code) {
+    case 'reviewer_unavailable': return '任务审查服务暂不可用（reviewer_unavailable）';
+    case 'stage_reviewer_unavailable': return '阶段审查服务暂不可用（stage_reviewer_unavailable）';
+    default: return code;
   }
 }
 
-function createSafeSampler(): ResourceSampler {
-  try {
-    return new WindowsResourceSampler();
-  } catch {
-    return {
-      async sample(): Promise<ResourceSample> {
-        return {
-          cpu: { usagePercent: 0, cores: 0 },
-          memory: { totalMb: 0, usedMb: 0, freeMb: 0, usagePercent: 0 },
-          piCount: 0,
-          source: 'fallback',
-          degraded: true,
-          degradeReason: 'sampler_constructor_failed',
-        };
-      },
-    };
-  }
-}
-
-// ── Summary (M2 compatible, extended with resource line already shown) ─
-
-async function showSummary(store: SqliteStateStore): Promise<void> {
-  console.log('  最近 Runs:');
-  const db = (store as any).db;
-  // Check if encrypted column exists
-  const runCols = db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>;
-  const hasEncryptedCol = runCols.some((c: { name: string }) => c.name === 'encrypted_request_text');
-  const selectCols = hasEncryptedCol
-    ? 'id, project_root, status, request_text, encrypted_request_text, created_at'
-    : 'id, project_root, status, request_text, created_at';
-  const rows = db.prepare(`SELECT ${selectCols} FROM runs ORDER BY created_at DESC LIMIT 10`).all() as Record<string, unknown>[];
-
-  if (rows.length === 0) {
-    console.log('    (无)');
+async function showSummary(store: StateQueryStore): Promise<void> {
+  const runs = await store.listRecentRuns();
+  if (runs.length === 0) {
+    console.log('  暂无运行记录。');
     return;
   }
-
-  for (const row of rows) {
-    const statusIcon = getStatusIcon(String(row.status));
-    console.log('    ' + statusIcon + ' ' + String(row.id).substring(0, 20) + ' - ' + String(row.status));
-    console.log('       项目: ' + String(row.project_root).substring(0, 40));
-    const requestText = String(row.request_text || '');
-    const encryptedText = hasEncryptedCol ? (row.encrypted_request_text ? String(row.encrypted_request_text) : null) : null;
-    // Use privacy-aware display if encrypted column exists
-    let displayText: string;
-    if (hasEncryptedCol && encryptedText) {
-      displayText = '[encrypted]';
-    } else if (hasEncryptedCol && !requestText) {
-      displayText = '[unavailable]';
-    } else {
-      displayText = requestText.substring(0, 50);
-    }
-    console.log('       需求: ' + displayText);
-    console.log('       时间: ' + String(row.created_at).substring(0, 19));
-    console.log('');
+  console.log('  最近运行');
+  for (const run of runs) {
+    const stages = await store.listStages(run.id);
+    const progress = summarizeProgress(await store.listTasks(run.id), stages);
+    const { pause } = await readRunPause(store, run, stages);
+    console.log(`  ${getStatusIcon(run.status)} ${run.id}  [${run.status}]  ${run.createdAt.slice(0, 19)}`);
+    console.log(`    ${formatProgress(progress)}`);
+    if (pause) console.log(`    暂停 · ${pauseReason(pause.reasonCode)}`);
+    console.log(`    ${run.projectRoot} · ${getDisplayText(run)}`);
   }
-
-  console.log('  提示: 使用 "brainctl status <run-id>" 查看详情');
+  console.log('  使用 brainctl status <run-id> 查看详情，沿用当前 --project 或 --db。');
 }
 
-// ── Run detail (M2 compatible, extended with event timeline) ──────────
-
-async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: string): Promise<void> {
+async function showRunDetail(store: StateQueryStore, runId: string, dbPath: string): Promise<void> {
   const run = await store.getRun(runId);
   if (!run) {
     console.log('  x Run ' + runId + ' 不存在。');
@@ -179,7 +124,18 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
   if (run.finishedAt) console.log('  完成: ' + run.finishedAt);
 
   const stages = await store.listStages(runId);
+  const tasks = await store.listTasks(runId);
+  const events = await store.listEvents(runId);
+  console.log('  ' + formatProgress(summarizeProgress(tasks, stages)));
+  const planReady = stages.length > 0 && tasks.length > 0 && events.some(event => event.eventType === 'plan_created');
+  const simulation = events.some(event => {
+    if (event.eventType !== 'plan_created' || !event.eventDataJson) return false;
+    try { return JSON.parse(event.eventDataJson).synthetic === true; } catch { return false; }
+  });
+  await showNextStep(store, run, stages, planReady, dbPath, simulation);
+
   if (stages.length > 0) {
+    const locks = await store.getActiveLocksForRun(runId);
     console.log('');
     console.log('  阶段 (' + stages.length + '):');
     for (const stage of stages) {
@@ -189,36 +145,27 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
       if (stage.integrationBranch) console.log('       int branch: ' + stage.integrationBranch);
 
       const attempts = await store.listAttemptsByStage(stage.id);
+      const stageTasks = tasksForStage(stage, tasks, attempts);
+      for (const task of stageTasks) {
+        console.log(`      ${getStatusIcon(task.status)} ${task.id} [${task.status}] · ${task.title}`);
+      }
       if (attempts.length > 0) {
         for (const att of attempts) {
           const attIcon = getStatusIcon(att.status);
-          console.log('      ' + attIcon + ' Attempt ' + att.attemptNumber + ' [' + att.status + ']');
+          console.log(`      ${attIcon} ${att.taskId} · Attempt ${att.attemptNumber} [${att.status}] · ${att.id}`);
           if (att.piPid != null) {
-            let alive = 'unknown';
-            try {
-              if (process.platform === 'win32') {
-                const out = execFileSync('tasklist', ['/FI', `PID eq ${att.piPid}`, '/FO', 'CSV', '/NH'], { stdio: 'pipe', encoding: 'utf-8', timeout: 1000 });
-                alive = out.includes('"' + att.piPid + '"') ? 'alive' : 'gone (interrupted)';
-              } else {
-                try { process.kill(att.piPid, 0); alive = 'alive'; } catch { alive = 'gone (interrupted)'; }
-              }
-            } catch { alive = 'unknown'; }
-            console.log('         PID: ' + att.piPid + ' (' + alive + ')');
+            console.log(`         PID: ${att.piPid} (${getPidState(att.piPid)})`);
           }
           if (att.worktreePath) console.log('         worktree: ' + att.worktreePath);
-          if (att.exitReason) console.log('         exit: ' + att.exitReason);
+          if (att.exitReason) console.log('         exit: ' + displayExitReason(att.exitReason));
           if (att.resultSource !== 'pi') console.log('         source: ' + att.resultSource + (att.adoptedCommit ? ' (' + att.adoptedCommit + ')' : ''));
           if (att.startedAt) console.log('         started: ' + att.startedAt);
           if (att.stoppedAt) console.log('         stopped: ' + att.stoppedAt);
         }
       }
 
-      // Active locks for this run
-      const locks = await store.getActiveLocksForRun(runId);
-      const stageLocks = locks.filter((l) => {
-        const stageAtts = attempts.map((a) => a.taskId);
-        return stageAtts.includes(l.taskId) && l.status === 'locked';
-      });
+      const taskIds = new Set(stageTasks.map(t => t.id));
+      const stageLocks = locks.filter(l => taskIds.has(l.taskId) && l.status === 'locked');
       if (stageLocks.length > 0) {
         console.log('       Active locks:');
         for (const l of stageLocks) {
@@ -238,32 +185,15 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
     }
   }
 
-  const costEntries = await store.listCostReservations(runId);
-  if (costEntries.length > 0) {
-    const latest = costEntries[costEntries.length - 1];
-    // written_off is an explicit budget release — it must NOT count as committed.
-    const committed = costEntries.reduce((sum, entry) => sum + (entry.status === 'confirmed' && entry.actualCost != null ? entry.actualCost : entry.status === 'released' || entry.status === 'written_off' ? 0 : entry.reservedCost), 0);
-    const byStatus = (status: string, phase?: string) => costEntries
-      .filter((e) => e.status === status && (phase === undefined || e.phase === phase))
-      .reduce((sum, e) => sum + e.reservedCost, 0);
-    const settledCost = costEntries
-      .filter((e) => e.status === 'confirmed')
-      .reduce((sum, e) => sum + (e.actualCost ?? 0), 0);
-    const parts = [
-      `调用配额: ${committed}/${latest.budgetLimit}（无单位，非金额）`,
-      `reserved ${byStatus('reserved', 'reserved')}`,
-      `spawned ${byStatus('reserved', 'spawned')}`,
-      `unavailable ${byStatus('unavailable')}`,
-      `written_off ${byStatus('written_off')}`,
-      `settled ${settledCost}`,
-    ];
-    console.log(`  ${parts.join(' ｜ ')}`);
+  const cost = await readRunCost(store, runId);
+  if (cost?.breakdown) {
+    const breakdown = Object.entries(cost.breakdown).map(([name, count]) => `${name} ${count}`);
+    console.log(`  调用配额: ${cost.committed}/${cost.limit}（无单位，非金额） ｜ ${breakdown.join(' ｜ ')}`);
   }
-  // R3: guard self-check audit — latest outcome for this run.
-  const selfChecks = (await store.listEvents(runId, 'pi_guard_selfcheck')).slice(-1);
-  if (selfChecks.length > 0) {
+  const selfCheck = events.filter(event => event.eventType === 'pi_guard_selfcheck').at(-1);
+  if (selfCheck) {
     try {
-      const data = JSON.parse(selfChecks[0].eventDataJson || '{}') as Record<string, unknown>;
+      const data = JSON.parse(selfCheck.eventDataJson || '{}') as Record<string, unknown>;
       const ok = data.ok === true;
       const version = data.piVersion ?? 'unknown';
       const verified = data.verifiedPiVersion ?? 'unknown';
@@ -273,17 +203,6 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
     } catch { /* unparsable event is not fatal */ }
   }
 
-  const pausedForResume = stages.find((stage) => stage.status === 'paused');
-  if (pausedForResume) {
-    const activePause = await store.getActivePauseForStage(pausedForResume.id);
-    const confirmation = activePause ? ` --confirm-pause ${activePause.id}` : '';
-    console.log(`  下一步: brainctl resume ${runId}${confirmation} --allow-real-project --db "${dbPath}"`);
-    if (!activePause) {
-      console.log('  ! 该暂停阶段缺少活动 PauseRecord；resume 将 fail closed，请先执行 reconcile 诊断。');
-    }
-  }
-
-  const events = await store.listEvents(runId);
   if (events.length > 0) {
     console.log('');
     console.log('  Events (' + events.length + '):');
@@ -306,20 +225,62 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
     console.log('');
     console.log('  Reconciled: 未执行过 reconciliation apply（状态未经收敛验证）');
   }
+}
 
-  // Show pause reason if stage is paused
-  const pausedStage = stages.find((s) => s.status === 'paused');
-  if (pausedStage) {
-    const pauseEvents = events.filter((e) => e.eventType === 'stage_paused' && e.stageId === pausedStage.id);
-    if (pauseEvents.length > 0) {
-      const lastPause = pauseEvents[pauseEvents.length - 1];
-      let reason = 'unknown';
-      if (lastPause.eventDataJson) {
-        try { reason = JSON.parse(lastPause.eventDataJson).reason || 'unknown'; } catch { /* */ }
-      }
-      console.log('');
-      console.log('  ! 暂停原因: ' + reason);
+async function showNextStep(
+  store: StateQueryStore, run: RunRecord, stages: StageRecord[], planReady: boolean, dbPath: string, simulation: boolean,
+): Promise<void> {
+  if (TERMINAL_RUN_STATUSES.includes(run.status)) return;
+  const decisions = await store.listApprovalDecisions(run.id);
+  if (run.status === 'planning' && evaluateG1Approvals(decisions).blocked) {
+    console.log('  计划审批已拒绝、撤销或过期，请重新规划。');
+    return;
+  }
+  const pending = decisions.filter(d => d.status === 'pending');
+  const { pause, pausedCount, resume, nextAction } = await readRunActions(store, run, stages, pending.length, dbPath);
+  if (pause) console.log(`  暂停 · ${pauseReason(pause.reasonCode)} · ID ${pause.id}`);
+  for (const decision of pending) {
+    console.log(`  待审批 [${decision.gate}] ${decision.decisionType} · ${decision.id}`);
+  }
+  if (pausedCount && !pause) {
+    console.log('  无法确定当前暂停记录。请先用 brainctl reconcile 只读诊断。');
+    return;
+  }
+  if (pause) {
+    if (!pause.recoverable) {
+      console.log('  该暂停不可直接恢复。请先用 brainctl reconcile 只读诊断。');
+      return;
     }
+    if (pause.reasonCode === 'reviewer_unavailable' || pause.reasonCode === 'stage_reviewer_unavailable') {
+      console.log(simulation
+        ? '  下一步 · 这是离线模拟的中断。核对已有提交后，可确认重试本地审查，无需登录。'
+        : '  下一步 · 先检查审查服务的登录状态和连接。服务恢复后，再确认是否重试审查。');
+    }
+    if (pause.requiredApprovalType && !pending.some(d => d.id === pause.decisionId)) {
+      console.log(`  需要 ${pause.requiredApprovalType} 审批 · ${pause.decisionId ?? '缺少决策 ID'}`);
+    }
+    if (nextAction) {
+      console.log(`  处理暂停原因后，可执行 ${nextAction}`);
+    } else {
+      console.log('  使用 brainctl resume 恢复时，必须用 --confirm-pause 指定当前暂停 ID。');
+      if (pending.length) console.log('  逐项核实后，用 --approve 指定同意的决策 ID。');
+      if (resume?.requiresDecisionNote) {
+        console.log('  请同时提供 --decision-note 说明产品决策。');
+      }
+    }
+  } else if (run.status === 'planning') {
+    if (!planReady) {
+      console.log('  计划尚未完整生成，无法批准。请检查规划进度或失败记录。');
+      return;
+    }
+    console.log(pending.length
+      ? '  审阅计划后，使用 brainctl run 和 --approve 逐项确认决策。'
+      : '  审阅计划后，使用 brainctl run 批准执行。');
+  } else {
+    return;
+  }
+  if (!isDisposableProject(run.projectRoot)) {
+    console.log('  仅在明确授权修改真实项目时，额外传入 --allow-real-project。');
   }
 }
 
@@ -327,7 +288,7 @@ async function showRunDetail(store: SqliteStateStore, runId: string, dbPath: str
  * Get display-safe text for a run record.
  * Shows encrypted/legacy_plaintext/unavailable status appropriately.
  */
-function getDisplayText(run: { requestText: string; encryptedRequestText?: string | null }): string {
+function getDisplayText(run: RunRecord): string {
   if (run.encryptedRequestText) {
     return '[encrypted]';
   }

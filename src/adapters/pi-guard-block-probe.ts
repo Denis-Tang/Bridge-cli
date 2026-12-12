@@ -18,13 +18,14 @@
 // - result carries NO raw provider output/prompt — only category/version/
 //   duration/hash (same policy as the zero-cost A probe).
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ProcessRunner, ProcessRunInput, ProcessRunResult } from './pi-worker-types.js';
 import type { PiProviderUsage } from './pi-worker-types.js';
 import { resolveWindowsCliCommand } from './windows-cli-resolver.js';
+import { detectPiVersion } from './pi-guard-selfcheck.js';
 import { PiProviderUsageAccumulator } from './pi-rpc-worker.js';
 import type { TaskSpec } from '../types/protocol.js';
 import {
@@ -315,17 +316,4 @@ export async function runGuardBlockProbe(options: GuardBlockProbeOptions): Promi
 
 function readMarker(p: string): string | null {
   try { return readFileSync(p, 'utf8'); } catch { return null; }
-}
-
-function detectPiVersion(piCommand: string): string | null {
-  try {
-    const resolved = resolveWindowsCliCommand(piCommand, ['--version']);
-    const out = execFileSync(resolved.command, [...resolved.args, '--version'], {
-      stdio: 'pipe', encoding: 'utf-8', timeout: 10_000, windowsHide: true,
-    });
-    const m = out.trim().match(/\d+\.\d+\.\d+/);
-    return m ? m[0] : out.trim().slice(0, 40);
-  } catch {
-    return null;
-  }
 }

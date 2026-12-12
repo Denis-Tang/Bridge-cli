@@ -1,7 +1,7 @@
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import type { SqliteConfig } from './sqlite-config.js';
 
 /**
@@ -32,6 +32,18 @@ export interface ApplyResult {
   skipped: number;
 }
 
+const migrationsDir = resolve(import.meta.dirname, 'migrations/sqlite');
+
+/** Read the bundled SQL even when there is no database to open yet. */
+export function loadMigrationFiles(directory = migrationsDir): MigrationRecord[] {
+  const files = readdirSync(directory).filter(file => file.endsWith('.sql')).sort();
+  if (!files.length) throw new Error(`No SQLite migration files found in ${directory}`);
+  return files.map(filename => {
+    const sql = readFileSync(resolve(directory, filename), 'utf-8');
+    return { ...parseMigrationFilename(filename), filename, checksum: computeChecksum(sql), sql };
+  });
+}
+
 /**
  * SQLite migration runner.
  * Reads migration files from src/state/migrations/sqlite/ and applies them in order.
@@ -45,7 +57,7 @@ export class SqliteMigrationRunner {
    */
   constructor(config: SqliteConfig, db: DatabaseSync) {
     this.db = db;
-    this.migrationsDir = resolve(import.meta.dirname, 'migrations/sqlite');
+    this.migrationsDir = migrationsDir;
   }
 
   /**
@@ -67,32 +79,13 @@ export class SqliteMigrationRunner {
    * Load all migration files from the migrations directory.
    */
   loadMigrations(): MigrationRecord[] {
-    if (!existsSync(this.migrationsDir)) {
-      return [];
-    }
-
-    const files = readdirSync(this.migrationsDir)
-      .filter((f) => f.endsWith('.sql'))
-      .sort();
-
-    return files.map((filename) => {
-      const parsed = parseMigrationFilename(filename);
-      const sql = readFileSync(resolve(this.migrationsDir, filename), 'utf-8');
-      return {
-        version: parsed.version,
-        name: parsed.name,
-        filename,
-        checksum: computeChecksum(sql),
-        sql,
-      };
-    });
+    return loadMigrationFiles(this.migrationsDir);
   }
 
   /**
-   * Get the migration plan: which migrations are applied and which are pending.
+   * Inspect applied and pending migrations without initializing a schema.
    */
   getPlan(): MigrationPlan {
-    this.ensureSchemaTable();
     const localMigrations = this.loadMigrations();
     const appliedMigrations = this.getAppliedMigrations();
 
@@ -110,7 +103,7 @@ export class SqliteMigrationRunner {
             `The migration file has been modified after application.`,
           );
         }
-        applied.push(local);
+        applied.push({ ...local, appliedAt: appliedRecord.appliedAt });
       } else {
         pending.push(local);
       }
@@ -124,6 +117,7 @@ export class SqliteMigrationRunner {
    */
   applyPending(): MigrationRecord[] {
     const plan = this.getPlan();
+    this.ensureSchemaTable();
     const applied: MigrationRecord[] = [];
 
     for (const migration of plan.pending) {
@@ -170,21 +164,22 @@ export class SqliteMigrationRunner {
    * Get already applied migrations from the database.
    */
   private getAppliedMigrations(): MigrationRecord[] {
-    this.ensureSchemaTable();
-    try {
-      const stmt = this.db.prepare('SELECT * FROM schema_migrations ORDER BY version ASC');
-      const rows = stmt.all() as Record<string, unknown>[];
-      return rows.map((row) => ({
-        version: String(row.version),
-        name: String(row.name),
-        filename: String(row.filename),
-        checksum: String(row.checksum),
-        appliedAt: String(row.applied_at),
-        sql: '',
-      }));
-    } catch {
-      return [];
-    }
+    const table = this.db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations'"
+    ).get();
+    if (!table) return [];
+    // A failed query must not be treated as an empty migration history.
+    const rows = this.db.prepare(
+      'SELECT version, name, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+    ).all();
+    return rows.map(row => ({
+      version: String(row.version),
+      name: String(row.name),
+      filename: String(row.filename),
+      checksum: String(row.checksum),
+      appliedAt: String(row.applied_at),
+      sql: '',
+    }));
   }
 }
 

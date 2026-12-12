@@ -3,8 +3,8 @@
 // G2/G3 are NOT implemented here (future phases).
 // Governance is OFF by default; all M2/M3 paths unchanged when disabled.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
-import { resolve as pathResolve, dirname as pathDirname } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync } from 'node:fs';
+import { resolve as pathResolve, dirname as pathDirname, posix } from 'node:path';
 import type { StateStore } from '../state/state-store.js';
 import type { StructuredPlan } from '../types/m2-types.js';
 import type {
@@ -244,21 +244,29 @@ export async function getPendingG1Approvals(
 export async function checkG1Approvable(
   store: StateStore,
   runId: string,
-): Promise<{ approvable: boolean; pendingDecisions: ApprovalDecision[] }> {
-  const pending = await getPendingG1Approvals(store, runId);
-  return { approvable: pending.length === 0, pendingDecisions: pending };
+) {
+  return evaluateG1Approvals(await store.listApprovalDecisions(runId));
+}
+
+export function isUnexpired(decision: ApprovalDecision, now = Date.now()): boolean {
+  return decision.expiresAt === null || Date.parse(decision.expiresAt) > now;
+}
+
+export function evaluateG1Approvals(decisions: ApprovalDecision[]) {
+  const g1 = decisions.filter(d => d.gate === 'G1');
+  const now = Date.now();
+  return {
+    approvable: g1.every(d => d.status === 'approved' && isUnexpired(d, now)),
+    pendingDecisions: g1.filter(d => d.status === 'pending' && isUnexpired(d, now)),
+    blocked: g1.some(d => !isUnexpired(d, now) || !['pending', 'approved'].includes(d.status)),
+  };
 }
 
 export async function approveG1Decision(
   store: StateStore,
   decisionId: string,
 ): Promise<boolean> {
-  const decision = await store.getApprovalDecision(decisionId);
-  if (!decision || decision.gate !== 'G1') return false;
-  if (decision.status !== 'pending') return false;
-
-  const now = new Date().toISOString();
-  return store.updateApprovalDecisionStatus(decisionId, 'approved', now);
+  return approveDecision(store, decisionId, 'G1');
 }
 
 export async function revokeDecision(
@@ -403,7 +411,7 @@ export async function approveDecision(
   const decision = await store.getApprovalDecision(decisionId);
   if (!decision) return false;
   if (expectedGate && decision.gate !== expectedGate) return false;
-  if (decision.status !== 'pending') return false;
+  if (decision.status !== 'pending' || !isUnexpired(decision)) return false;
   const now = new Date().toISOString();
   return store.updateApprovalDecisionStatus(decisionId, 'approved', now);
 }
@@ -457,6 +465,14 @@ function matchesPattern(inputPath: string, pattern: string): boolean {
 }
 
 export function isDisposableProject(projectPath: string): boolean {
-  const normalized = projectPath.replace(/\\/g, '/');
-  return normalized.includes('.brainctl-dev/') || normalized.endsWith('.brainctl-dev');
+  // Match a directory, never a suffix like "customer.brainctl-dev". An alias
+  // inside the sandbox must not turn an external checkout into a demo project.
+  const containsMarker = (path: string) =>
+    posix.normalize(path.replace(/\\/g, '/')).split('/').includes('.brainctl-dev');
+  if (!containsMarker(projectPath)) return false;
+  try {
+    return !existsSync(projectPath) || containsMarker(realpathSync(projectPath));
+  } catch {
+    return false;
+  }
 }

@@ -5,16 +5,15 @@
 // These tests use unique random canary tokens per run. Test logs must
 // report only field/file names and match counts, NEVER the canary itself.
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, afterAll, beforeEach, onTestFinished } from 'vitest';
 import { randomBytes, createHash } from 'node:crypto';
-import { mkdirSync, existsSync, readFileSync, unlinkSync, rmSync } from 'node:fs';
-import { resolve, join, dirname } from 'node:path';
+import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PrivacyService, type DataClassification } from '../src/privacy/privacy-service.js';
 import { Aes256GcmService } from '../src/privacy/crypto.js';
 import { SqliteStateStore } from '../src/state/sqlite-store.js';
 import { SqliteMigrationRunner } from '../src/state/sqlite-migration-runner.js';
-import { readSqliteConfigFromEnv } from '../src/state/sqlite-config.js';
 import { sanitizeText, sanitizeEventData, containsSecrets, computeHash } from '../src/privacy/sanitizer.js';
 import { buildSubprocessEnv, buildMinimalSubprocessEnv, getEnvDiagnostics } from '../src/privacy/env-allowlist.js';
 import { createDefaultProfile, resolvePrivacyProfile, isDebugActive } from '../src/privacy/profile.js';
@@ -56,19 +55,20 @@ function countCanaryInDir(dir: string, canary: string): Map<string, number> {
 }
 
 // ══════════════════════════════════════════════════════════════
-// Test database path
+// Per-test SQLite fixture
 // ══════════════════════════════════════════════════════════════
 
-const TEST_DB_DIR = resolve(tmpdir(), 'brainctl-privacy-test-' + Date.now());
-const TEST_DB_PATH = resolve(TEST_DB_DIR, 'test.db');
-
-function cleanDb() {
-  try {
-    if (existsSync(TEST_DB_PATH)) unlinkSync(TEST_DB_PATH);
-    if (existsSync(TEST_DB_DIR + '-wal')) unlinkSync(TEST_DB_DIR + '-wal');
-    if (existsSync(TEST_DB_DIR + '-shm')) unlinkSync(TEST_DB_DIR + '-shm');
-    try { rmSync(TEST_DB_DIR, { recursive: true, force: true }); } catch { /* ok */ }
-  } catch { /* cleanup best-effort */ }
+function createTestStore(privacy: PrivacyService | null): SqliteStateStore {
+  const dir = mkdtempSync(join(tmpdir(), 'brainctl-privacy-test-'));
+  const path = join(dir, 'test.db');
+  const store = SqliteStateStore.create(path, privacy);
+  onTestFinished(async () => {
+    // The legacy read test closes the writer before reopening the database.
+    if (store.getDatabase().isOpen) await store.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  new SqliteMigrationRunner({ path }, store.getDatabase()).applyPending();
+  return store;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -487,35 +487,18 @@ describe('Privacy Profile — resolution and expiry', () => {
 
 describe('SQLite Privacy Integration', () => {
   const key = randomBytes(32).toString('hex');
-  let store: SqliteStateStore;
   let ps: PrivacyService;
-  let testIndex = 0;
 
-  function setupTestDb() {
-    cleanDb();
-    mkdirSync(TEST_DB_DIR, { recursive: true });
+  beforeEach(() => {
     ps = new PrivacyService({
       profile: createDefaultProfile(),
       crypto: new Aes256GcmService(key),
       projectRoot: '/test/project',
     });
-    store = SqliteStateStore.create(TEST_DB_PATH, ps);
-    const db = (store as any).db;
-    // Apply migrations
-    const runner = new SqliteMigrationRunner({ path: TEST_DB_PATH } as any, db);
-    runner.applyPending();
-  }
-
-  beforeEach(() => {
-    testIndex++;
-    setupTestDb();
-  });
-
-  afterAll(() => {
-    cleanDb();
   });
 
   it('createRun encrypts requestText and stores encrypted_request_text', async () => {
+    const store = createTestStore(ps);
     const canary = makeCanary();
     const run = await store.createRun({
       id: 'test-run-1',
@@ -544,9 +527,7 @@ describe('SQLite Privacy Integration', () => {
   });
 
   it('createRun without privacy service stores as legacy plaintext', async () => {
-    cleanDb();
-    mkdirSync(TEST_DB_DIR, { recursive: true });
-    const plainStore = SqliteStateStore.create(TEST_DB_PATH, null);
+    const plainStore = createTestStore(null);
     const canary = makeCanary();
     await plainStore.createRun({
       id: 'test-run-2',
@@ -562,10 +543,10 @@ describe('SQLite Privacy Integration', () => {
     expect(retrieved).not.toBeNull();
     expect(retrieved!.requestText).toContain(canary);
     expect(retrieved!.encryptedRequestText).toBeNull();
-    await plainStore.close();
   });
 
   it('createEvent with privacy service sanitizes event data', async () => {
+    const store = createTestStore(ps);
     const canary = makeCanary();
     // First create a run
     await store.createRun({
@@ -637,6 +618,7 @@ describe('SQLite Privacy Integration', () => {
   });
 
   it('updateAttemptResult encrypts workerResultJson', async () => {
+    const store = createTestStore(ps);
     const canary = makeCanary();
     // Create a run and attempt
     await store.createRun({
@@ -650,7 +632,7 @@ describe('SQLite Privacy Integration', () => {
     });
 
     // We need to create an attempt first
-    const db = (store as any).db;
+    const db = store.getDatabase();
     // Need parent records: stages -> tasks -> task_attempts
     db.prepare(
       "INSERT INTO stages (id, run_id, stage_number, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -695,9 +677,7 @@ describe('SQLite Privacy Integration', () => {
 
 describe('Legacy Database Compatibility', () => {
   it('reads legacy plaintext runs without crashing', async () => {
-    cleanDb();
-    mkdirSync(TEST_DB_DIR, { recursive: true });
-    const plainStore = SqliteStateStore.create(TEST_DB_PATH, null);
+    const plainStore = createTestStore(null);
     const canary = makeCanary();
     await plainStore.createRun({
       id: 'legacy-run',
@@ -716,14 +696,15 @@ describe('Legacy Database Compatibility', () => {
       crypto: null,
       projectRoot: '/test/project',
     });
-    const privacyStore = SqliteStateStore.create(TEST_DB_PATH, ps);
-    const retrieved = await privacyStore.getRun('legacy-run');
-    expect(retrieved).not.toBeNull();
-    expect(retrieved!.requestText).toContain(canary);
-    expect(retrieved!.encryptedRequestText).toBeNull();
-    // Legacy data is read-compatible, not modified
-    await privacyStore.close();
-    cleanDb();
+    const privacyStore = SqliteStateStore.create(plainStore.getPath(), ps);
+    try {
+      const retrieved = await privacyStore.getRun('legacy-run');
+      expect(retrieved).not.toBeNull();
+      expect(retrieved!.requestText).toContain(canary);
+      expect(retrieved!.encryptedRequestText).toBeNull();
+    } finally {
+      await privacyStore.close();
+    }
   });
 });
 

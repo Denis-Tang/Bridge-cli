@@ -1,13 +1,60 @@
-# Bridge（CLI: `brainctl`）
+# Bridge · 可中断、可恢复的本地编程任务
 
-Bridge 是一个本地长任务编排器：Codex 负责结构化规划和关键审查，Pi 在独立 Git worktree 中施工，SQLite 保存唯一任务状态。目标是在不降低质量门的前提下，把可委派施工从 Codex 转给 Pi，并通过阶段并发缩短长任务耗时。
+Bridge 在本地把复杂的编程需求拆成可并行、可恢复的任务。Codex 负责规划和审查，Pi 在隔离的 Git worktree 中修改代码，SQLite 记录执行进度。任务中断后，可以复核已有提交，从暂停点继续。
 
-> Bridge 已能验证“减少逐任务 Codex 审查调用”和“并发任务重叠执行”，但没有完成同任务真实 Provider sequential A/B，因此不宣称固定 Token 节省百分比。Pi Token 用量与调用配额是可观测的代价与护栏。
+## 一条命令体验恢复
+
+准备好 Node.js 24.x 和 Git。安装了命令行工具后，在任意目录运行下面的命令。演示使用模拟模型，不需要 Pi、Codex、登录或 API 密钥。
+
+```sh
+bridge demo
+```
+
+从源码试用时，在 Bridge 仓库中运行 `npm ci --replace-registry-host=registry.npmmirror.com`，再运行 `npm run demo`。如果拿到的是本地安装包，可在空目录用 `npm exec --package=./bridge-orchestrator-0.1.0.tgz -- bridge demo`。首次安装依赖需要 npm 注册表或本地缓存。
+
+演示在临时 Git 仓库里完成一个小需求，把以分为单位的订单金额导出成 CSV。程序会真实创建提交并测试 1,250 分和 5 分两种输入，随后模拟一次审查服务中断。
+
+| 观察点 | 演示如何验证 |
+|---|---|
+| 中断时主分支是否干净 | 在施工进程退出后读取 SQLite，检查 `main` 尚未出现导出文件 |
+| 重启后有没有重复施工 | 通过 CLI 的 `resume` 在新进程重试审查，确认前后只有同一条执行记录，审查的提交哈希未变 |
+| 合并结果是否正确 | 验证原提交已合入 `main`、覆盖完整、路径锁已释放，在目标分支再次运行测试，输出 `BR-42,12.50` |
+
+默认演示结束会清理临时项目。要亲手操作，可运行 `bridge demo --pause`，源码用户运行 `npm run demo -- --pause`。该模式会保留临时仓库，并打印本次运行的查看及恢复命令。只对演示生成的暂停和重试决策使用这些命令。验证完成后可删除输出中标注的临时目录。
+
+`bridge demo --json` 输出中断前的 `paused.commit` 和恢复后的 `result.reviewedCommit` 等证据。模拟审查不能用于评估真实模型的审查质量。原有问候文件演示可在源码目录运行 `npm run demo:hello`。
+
+## 常用命令
+
+构建后，在 Bridge 仓库中用 `npm run --silent bridge -- --help` 查看帮助。安装了本地包的环境可使用 `bridge` 或原来的 `brainctl`，两者调用同一份程序。下表假设当前目录是目标项目。
+
+| 目标 | 命令 | 行为 |
+|---|---|---|
+| 检查项目配置 | `bridge init` | 只预览，`--apply` 才写入 |
+| 预览请求 | `bridge plan "任务" --dry-run` | 不调用模型，也不创建运行 |
+| 生成真实计划 | `bridge plan "任务" --worker real-pi --reviewer codex-cli` | 调用 Codex 规划，保存执行配置，等待审批 |
+| 核对计划 | `bridge status <run-id>` | 只读查看任务、审批、配额和暂停原因，可加 `--json` |
+| 批准执行 | `bridge run <run-id> --allow-real-project` | 真实项目需明确授权。按需附加 `--approve <decision-id>` 逐项确认 |
+| 恢复暂停 | `bridge resume <run-id> --confirm-pause <pause-id> --allow-real-project` | 核对当前暂停。产品决策还需匹配的 `--approve` 和非空 `--decision-note` |
+
+`plan` 和 `run` 兼容原来的 `submit` 和 `approve`。省略运行 ID 时，`status` 列出最近十条记录，`run` 和 `resume` 只会选择目标项目唯一未结束的运行。没有匹配或存在多条记录时会停止。恢复没有暂停记录的中断运行必须显式指定运行 ID。
+
+`run` 与 `resume` 返回 `0` 表示执行完成，`2` 表示调度返回但尚未完成，或已处理单项审批、仍需确认其他决策。输入、权限、预检或执行出错时返回 `1`。请用 `status <run-id>` 确认具体状态。
+
+## 复现对照实验
+
+| 命令 | 可验证的内容 |
+|---|---|
+| `npm run bench` | 真实 Git 和 SQLite，模拟模型。每组跑 3 轮相同的 8 个任务，比较串行、并行、并行加聚合审查，逐轮验证目标分支 |
+| `npm run ab:compare -- --demo` | 用固定合成数据演示报告校验，输出 `SYNTHETIC` |
+| `npm run --silent ab:compare -- --report ./ab-results.json --json` | 离线校验已有报告，输出中位数、范围、失败轮和取消轮 |
+
+以上命令均不调用外部模型。模拟耗时和调用数不能换算为实际 Token 或费用。真实对照需要单独授权、配额和原始证据，见[实验手册](docs/REAL-PROVIDER-AB-RUNBOOK.md)。
 
 ## 当前状态
 
-- **版本**：`v0.1.0`（已打标签并发布）
-- **fake/disposable 全回归**：✅ 95 文件 / 1190 用例全绿（fresh-clone 一条命令可复现）
+- 当前包版本为 `0.1.0`。本工作区改动尚未发布到 npm。
+- 模拟回归和真实运行的验证范围见 [运行记录](docs/REAL-RUN-READINESS.md)。
 - **真实 Provider 端到端**：⏸ 待授权运行（尚未完成同任务真实 Pi/Codex 端到端验证）
 - **Token 节省声明**：⚠️ 未完成 sequential A/B，不宣称固定节省百分比
 
@@ -36,14 +83,12 @@ flowchart LR
 要求 Node.js 24.x（支持区间 `>=24.0.0 <25.0.0`）和 Git；真实施工另需已配置的 Pi CLI 和 Codex CLI。Bridge 不支持 Node 22，也不会在 doctor 中放宽该区间。
 
 ```powershell
-npm ci
+npm ci --replace-registry-host=registry.npmmirror.com
 npm run check
 npm run brainctl -- doctor
 ```
 
 测试和 CI 只使用 fake Provider 或 disposable Git 夹具，不应消耗真实 Provider Token。
-
-当前 fake/disposable 验收数字在每次最终全回归后写入 [docs/REAL-RUN-READINESS.md](docs/REAL-RUN-READINESS.md)；README 不复制可能漂移的中间数字。测试与 CI 不运行真实 Provider，也不构成 sequential A/B 证据。
 
 ### 运行方式（受限环境固化）
 
@@ -53,23 +98,35 @@ npm run brainctl -- doctor
 - **integration worktree 依赖**：stage 质量门在新建的 integration worktree 内运行，而 `git worktree add` 不会带入 `node_modules`。调度器默认在跑门之前把 worktree 的 `node_modules` junction 到 run 本地依赖副本（`.brainctl-dev/int-deps/<runId>/node_modules`，见 `src/core/int-deps.ts`），不会指向主仓库 node_modules，避免 merge 后 worktree 清理连带清空主仓库依赖。
 - **构建产物自检**：`brainctl doctor` 会核对 `dist/state/migrations/sqlite/*.sql` 数量与 src 一致（15），缺失会提示重新执行 `npm run build`。
 
-## 五步使用
+## 接入真实项目
+
+先用 `init` 预览配置。确认后加 `--apply` 写入配置，填写允许修改的 `allowedPaths` 并核对质量门。真实规划会调用 Codex，需要先配置 `costBudget` 和启用 `governance.enabled`。真实 Pi 施工需要配对 `codex-cli` 审查，详见 [项目配置](docs/CONFIG.md)。
+
+以下 PowerShell 示例先从 Bridge 仓库取得已构建的 CLI 路径，再切换到目标项目。这样治理配置和默认 SQLite 状态库都位于目标项目下。逐步执行，确认每一步的结果后再继续。
 
 ```powershell
-# 1. 只读探测；加 --apply 才写项目配置
-npm run brainctl -- init --project "C:\path\to\project"
+$cli = (Resolve-Path ./dist/cli/brainctl.js).Path
+Set-Location "C:\path\to\project"
 
-# 2. 生成结构化计划（plan 是 submit 的别名）
-npm run brainctl -- plan "实现一个分阶段需求" --project "C:\path\to\project"
+# 1. 只读预览。确认配置后重新运行并加 --apply，再编辑 .brainctl/project.json
+node $cli init
 
-# 3. 查看计划和状态；可用 --project 或 --db 明确定位状态库
-npm run brainctl -- status <run-id> --project "C:\path\to\project"
+# 2. 确认写入范围、质量门和调用配额已配置，启用治理
+node $cli config project .
+node $cli config set governance.enabled true
 
-# 4. 批准并执行（run 是 approve 的别名）
-npm run brainctl -- run <run-id> --allow-real-project --db "C:\path\to\state.db"
+# 3. 调用真实 Codex 生成计划，指定真实施工与审查工具
+node $cli plan "实现一个分阶段需求" --worker real-pi --reviewer codex-cli
 
-# 5. 可选：启动本机只读状态台
-npm run brainctl -- dashboard --run-id <run-id> --project "C:\path\to\project"
+# 4. 将示例值替换为上一步返回的运行 ID，核对计划和待审批项
+$runId = "run_..."
+node $cli status $runId
+
+# 5. 处理待审批项并确认允许修改项目后，批准执行
+node $cli run $runId --allow-real-project
+
+# 可选，启动本机只读状态台
+node $cli dashboard --run-id $runId
 ```
 
 Dashboard 只允许绑定 `127.0.0.1`、`localhost` 或 `::1`，没有批准、取消、重试或写入 API。命令行仍是完整控制面。
@@ -167,6 +224,6 @@ Bridge 的完成条件不是 Worker 自报 PASS，而是证据链全部成立：
 
 ## 开源协作
 
-项目采用 MIT License，并提供 Windows + Node 24 的 fake/disposable CI 基线。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [SECURITY.md](SECURITY.md)。当前面向用户的产品名称为 Bridge；`brainctl` 仅表示 CLI 可执行文件。
+项目采用 MIT License。CI 在 Windows 和 Ubuntu 上使用 Node.js 24 运行模拟回归和本地演示。提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [SECURITY.md](SECURITY.md)。当前面向用户的产品名称为 Bridge；`brainctl` 仅表示 CLI 可执行文件。
 
 进一步设计与验收材料位于 `docs/`。权威文档和 10 份历史 HANDOFF 的定位见 [docs/HISTORY.md](docs/HISTORY.md)；其中 `TOKEN-EFFICIENT-CONTRACT.md`、`SYSTEM-DESIGN.md` 和 `REAL-PROVIDER-AB-RUNBOOK.md` 是最重要的边界文档。

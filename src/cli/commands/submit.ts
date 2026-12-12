@@ -1,20 +1,19 @@
 import { Command } from 'commander';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { resolve, relative, dirname, isAbsolute } from 'node:path';
+import { resolve, dirname, isAbsolute } from 'node:path';
 import { WorktreeManager } from '../../git/worktree-manager.js';
 import { MergeManager } from '../../git/merge-manager.js';
 import { DiffScopeValidator } from '../../git/diff-scope-validator.js';
 import { QualityGateRunner, type QualityGateConfig } from '../../quality/quality-gate-runner.js';
 import { LocalRuleReviewer } from '../../adapters/local-rule-reviewer.js';
 import { CodexCliReviewer } from '../../adapters/codex-cli-reviewer.js';
-import { CodexReviewer } from '../../adapters/codex-reviewer.js';
 import { PiRpcWorker } from '../../adapters/pi-rpc-worker.js';
 import { CodexTechnicalClarifier } from '../../adapters/codex-technical-clarifier.js';
 import type { PiWorkerConfig } from '../../adapters/pi-worker-types.js';
 import { ObsidianRecorder } from '../../recorder/obsidian-recorder.js';
 import { CodexCliBrain } from '../../adapters/codex-cli-brain.js';
-import type { StructuredPlan, StructuredTaskSpec } from '../../types/m2-types.js';
+import type { StructuredPlan } from '../../types/m2-types.js';
 import { SqliteLedgerSink, estimateForCallType } from '../../core/token-telemetry.js';
 import { preCheckBudget, postCheckBudget } from '../../core/token-budget.js';
 import { ensureDefaultPolicies } from '../../core/budget-policy-store.js';
@@ -43,13 +42,13 @@ export const submitCommand = new Command('submit')
   .argument('<request>', '自然语言需求描述')
   .option('--dry-run', '仅验证输入并生成示例 JobRequest，不执行实际调度')
   .option('--local-run', '在 disposable 项目上执行本地真实试运行')
-  .option('--project <path>', '目标项目路径（仅 --local-run 模式需要）')
+  .option('--project <path>', '规划默认当前目录，--local-run 需显式指定路径')
   .option('--allow-real-project', '允许对非 disposable 项目执行 --local-run')
   .option('--demo-fixture', '启用明确的 fake demo fixture 模式（仅与 --demo-file 联用）')
   .option('--demo-file <path>', 'fake demo fixture 要写入的项目内相对路径')
-  .option('--worker <type>', 'Worker 类型: fake (默认) 或 real-pi', 'fake')
+  .option('--worker <type>', 'Worker 类型: fake (默认) 或 real-pi，真实执行需显式指定')
   .option('--worker-timeout-ms <ms>', 'Worker 超时毫秒数（仅 real-pi，默认 180000，最小 30000）')
-  .option('--reviewer <type>', 'Reviewer 类型: local-rule (默认) 或 codex-cli', 'local-rule')
+  .option('--reviewer <type>', 'Reviewer 类型: local-rule (默认) 或 codex-cli，真实审查需显式指定')
   .option('--execution-mode <mode>', '执行模式: token-efficient (默认), simple 或 default')
   .action(async (request: string, options: { dryRun?: boolean; localRun?: boolean; project?: string; allowRealProject?: boolean; demoFixture?: boolean; demoFile?: string; worker?: string; workerTimeoutMs?: string; reviewer?: string; executionMode?: string }) => {
     console.log('═'.repeat(50));
@@ -112,8 +111,6 @@ export const submitCommand = new Command('submit')
       const recordsRoot = resolve(projectPath, '.brainctl-dev/obsidian-demo');
       const logDir = resolve(projectPath, '.brainctl-dev/logs');
       const sessionDir = resolve(projectPath, '.brainctl-dev/sessions');
-      mkdirSync(logDir, { recursive: true });
-      mkdirSync(sessionDir, { recursive: true });
 
       const workerType = options.worker || 'fake';
       const reviewerType = options.reviewer || 'local-rule';
@@ -141,6 +138,22 @@ export const submitCommand = new Command('submit')
       const runtime = loadRuntimeProjectConfig(projectPath, {
         cliOverrides: { worker: workerType, reviewer: reviewerType, workerTimeoutMs, executionMode: options.executionMode },
       });
+      // A disposable fixture can authorize its single explicit output file.
+      // Never widen a project's configured write scope to accommodate a demo.
+      const { allowedPaths, forbiddenPaths } = runtime.resolved;
+      const localPaths = allowedPaths.length === 0 && realProjectGate.isDisposable
+        && workerType === 'fake' && options.demoFile ? [options.demoFile] : allowedPaths;
+      if (localPaths.length === 0) {
+        submitCommand.error('请先在 .brainctl/project.json 中设置 allowedPaths。');
+      }
+      const validator = new DiffScopeValidator();
+      if (workerType === 'fake' && options.demoFile) {
+        const scope = validator.validate([options.demoFile], localPaths, forbiddenPaths);
+        if (!scope.valid) submitCommand.error(`Scope violation: ${scope.violations.join('; ')}`);
+      }
+      if (workerType === 'real-pi' && reviewerType !== 'codex-cli') {
+        submitCommand.error('真实 Pi 施工需要 --reviewer codex-cli。');
+      }
       if (workerType === 'real-pi' || reviewerType === 'codex-cli') {
         const cost = runtime.resolved.costBudget;
         if (!cost) {
@@ -154,6 +167,8 @@ export const submitCommand = new Command('submit')
           process.exit(1);
         }
       }
+      mkdirSync(logDir, { recursive: true });
+      mkdirSync(sessionDir, { recursive: true });
       const localPrivacyService = PrivacyService.create({ projectRoot: projectPath });
       const targetBranch = runtime.resolved.targetBranch || detectBranch(projectPath);
       if (!targetBranch) {
@@ -296,8 +311,8 @@ export const submitCommand = new Command('submit')
             title: 'Pi Worker 施工任务',
             goal: request,
             dependencies: [],
-            allowedPaths: runtime.resolved.allowedPaths.length > 0 ? runtime.resolved.allowedPaths : ['.'],
-            forbiddenPaths: runtime.resolved.forbiddenPaths,
+            allowedPaths: localPaths,
+            forbiddenPaths,
             contextFiles: [],
             acceptanceChecks: ['任务完成'],
             allowedCommands: ['git diff', 'git add', 'git commit', 'node', 'npm'],
@@ -342,10 +357,9 @@ export const submitCommand = new Command('submit')
         phaseStatus.push({ name: '检查范围', ok: false });
         console.log('  ▶ 阶段 4/7: 检查 diff 范围...');
         const changedFiles = wtm.getChangedFiles(fullWtPath, targetBranch);
-        const validator = new DiffScopeValidator();
-        const scopeResult = validator.validate(changedFiles, runtime.resolved.allowedPaths.length > 0 ? runtime.resolved.allowedPaths : ['.'], runtime.resolved.forbiddenPaths);
-        if (scopeResult.forbiddenFiles.length > 0) {
-          throw new Error(`Scope violation: ${scopeResult.forbiddenFiles.join(', ')}`);
+        const scopeResult = validator.validate(changedFiles, localPaths, forbiddenPaths);
+        if (!scopeResult.valid) {
+          throw new Error(`Scope violation: ${scopeResult.violations.join(', ')}`);
         }
         console.log(`    变更文件: ${changedFiles.join(', ') || '(无)'}`);
         phaseStatus[3].ok = true;
@@ -461,35 +475,15 @@ export const submitCommand = new Command('submit')
       return;
     }
 
-    // ── M2 Structured Plan mode ────────────────────────────────
-    if (!options.dryRun && !options.localRun) {
-      if (!options.project) {
-        console.log('  x M2 mode requires --project <path>');
-        process.exit(1);
-      }
-      return await handleStructuredPlan(request, options.project, options);
-    }
-
-    // ── Default ──────────────────────────────────────────────────────
-    console.log('\n  请指定执行模式:');
-    console.log('    --dry-run              预览 JobRequest，不执行');
-    console.log('    --local-run            在 disposable 项目上运行；fake 需显式 --demo-fixture --demo-file');
-    console.log('    --worker <type>        Worker 类型: fake (默认) 或 real-pi');
-    console.log('    --worker-timeout-ms    Worker 超时毫秒数（仅 real-pi，默认 180000）');
-    console.log('    --reviewer <type>      Reviewer 类型: local-rule (默认) 或 codex-cli');
-    console.log('\n  示例:');
-    console.log('    npm run brainctl -- submit "修改文档" --dry-run');
-    console.log('    npm run brainctl -- submit "修改 demo 文件" --project .brainctl-dev/fixtures/demo-target-repo --local-run --demo-fixture --demo-file <relative-path>');
-    console.log('    npm run brainctl -- submit "修改 src/message.txt" --project .brainctl-dev/fixtures/demo-target-repo --local-run --worker real-pi');
-    console.log('    npm run brainctl -- submit "修改 src/message.txt" --project .brainctl-dev/fixtures/demo-target-repo --local-run --reviewer codex-cli');
-    console.log('═'.repeat(50));
+    const planned = await handleStructuredPlan(request, options.project ?? '.', options);
+    if (!planned) process.exitCode = 1;
   });
 
-// M2 Structured Plan helper
-async function handleStructuredPlan(request: string, projectPath: string, options: { worker?: string; reviewer?: string; workerTimeoutMs?: string; executionMode?: string }): Promise<void> {
+// Structured planning writes to the same project database as status and run.
+async function handleStructuredPlan(request: string, projectPath: string, options: { worker?: string; reviewer?: string; workerTimeoutMs?: string; executionMode?: string }): Promise<boolean> {
   const runId = 'run_' + Date.now();
-  const config = readSqliteConfigFromEnv();
   const projectRoot = resolve(projectPath);
+  const config = readSqliteConfigFromEnv(projectRoot);
   try { execFileSync('git', ['rev-parse', '--git-dir'], { cwd: projectRoot, stdio: 'pipe' }); }
   catch { console.log('  x --project must be a valid Git repo: ' + projectRoot); process.exit(1); }
 
@@ -501,39 +495,57 @@ async function handleStructuredPlan(request: string, projectPath: string, option
       executionMode: options.executionMode,
     },
   });
+  // A project setting alone cannot authorize a real worker or reviewer.
+  if (runtime.resolved.worker.type === 'real-pi'
+    && (options.worker !== 'real-pi' || options.reviewer !== 'codex-cli')) {
+    console.log('  x 真实 Pi 施工需要显式指定 --worker real-pi --reviewer codex-cli。未启动规划。');
+    return false;
+  }
+  if (runtime.resolved.reviewer.type === 'codex-cli' && options.reviewer !== 'codex-cli') {
+    console.log('  x 真实 Codex 审查需要显式指定 --reviewer codex-cli。未启动规划。');
+    return false;
+  }
   const executionConfigSnapshot = createExecutionConfigSnapshot(runtime.resolved);
 
   // ── M4: Initialize governance before Brain call ──
   resetGovernanceConfigCache();
-  const govCfg = getGovernanceConfig(projectRoot);
-  const governanceEnabled = govCfg.enabled;
 
   if (!runtime.resolved.costBudget) {
     console.log('  x 真实 Codex 规划需要在 .brainctl/project.json 配置 costBudget；未启动 Provider。');
-    return;
+    return false;
   }
-  if (!governanceEnabled) {
+  if (!getGovernanceConfig(projectRoot).enabled) {
     console.log('  x 真实 Codex 规划需要开启 governance.enabled，以便调用配额和用量状态写入 SQLite；未启动 Provider。');
     console.log('  请先运行: brainctl config set governance.enabled true');
-    return;
+    return false;
   }
 
-  console.log('  Calling Codex CLI for structured plan (project: ' + projectRoot + ')...');
   const planDir = resolve(projectRoot, '.brainctl-dev/plan-logs');
   mkdirSync(planDir, { recursive: true });
 
   const now = new Date().toISOString();
 
-  // ── governance=true: create store/run BEFORE Brain for ledger context ──
-  // ── governance=false: call Brain FIRST, only create store after valid plan (M2 behavior) ──
-
-  if (governanceEnabled) {
-    // ── M4 governance path ──
-    const privacyService = PrivacyService.create({ projectRoot });
-    const store = SqliteStateStore.create(config.path, privacyService);
+  // Persist the run before invoking the planner so its reservation and usage are tracked.
+  const privacyService = PrivacyService.create({ projectRoot });
+  const store = SqliteStateStore.create(config.path, privacyService);
+  let created = false;
+  let planned = false;
+  try {
     const runner = new SqliteMigrationRunner(config, store.getDatabase());
     runner.applyPending();
     await store.createRun({ id: runId, projectId: runtime.projectConfig.projectId, projectRoot, requestText: request, status: 'planning', executionConfigSnapshot, createdAt: now, updatedAt: now });
+
+    created = true;
+    await ensureDefaultPolicies(store);
+    const est = estimateForCallType('codex_plan', { requestText: request });
+    const check = await preCheckBudget(store, runId, 'codex_plan', est.total);
+    if (!check.allowed) {
+      console.log('  x Token budget exceeded for planning: ' + check.reason);
+      await store.createEvent({ id: runId + '-ev-plan-budget-exceeded', runId, eventType: 'token_budget_exceeded', eventData: { policyType: 'codex_plan', remaining: check.remaining, limit: check.limit } });
+      console.log('  Plan is NOT approvable.');
+      console.log('  请检查规划 Token 预算，调整后重新生成计划。');
+      return false;
+    }
 
     const cost = runtime.resolved.costBudget;
     const costGate = await store.reserveCost!({
@@ -547,24 +559,10 @@ async function handleStructuredPlan(request: string, projectPath: string, option
       console.log('  "--increase-budget" only raises TOKEN limits and will NOT unblock this.');
       console.log('  Edit .brainctl/project.json -> costBudget.limit (or run brainctl budget write-off for stale reservations), then retry.');
       await store.createEvent({ id: runId + '-ev-plan-cost-exceeded', runId, eventType: 'cost_budget_exceeded', eventData: { remaining: costGate.remaining } });
-      await store.close();
-      return;
+      return false;
     }
 
-    await ensureDefaultPolicies(store);
-    const est = estimateForCallType('codex_plan', { requestText: request });
-    const check = await preCheckBudget(store, runId, 'codex_plan', est.total);
-
-    if (!check.allowed) {
-      console.log('  x Token budget exceeded for planning: ' + check.reason);
-      await store.createEvent({ id: runId + '-ev-plan-budget-exceeded', runId, eventType: 'token_budget_exceeded', eventData: { policyType: 'codex_plan', remaining: check.remaining, limit: check.limit } });
-      console.log('  Plan is NOT approvable.');
-      console.log('  Use "brainctl resume ' + runId + ' --increase-budget <tokens>" to raise the codex_plan TOKEN limit.');
-      console.log('  (This only affects the token budget; a costBudget block is handled separately and is not raised by --increase-budget.)');
-      await store.close();
-      return;
-    }
-
+    console.log('  Calling Codex CLI for structured plan (project: ' + projectRoot + ')...');
     const sink = new SqliteLedgerSink(store);
     const planCtx: import('../../core/token-telemetry.js').InvocationContext = { runId, callType: 'codex_plan', callId: runId + '-plan', model: 'codex-cli' };
 
@@ -581,8 +579,7 @@ async function handleStructuredPlan(request: string, projectPath: string, option
       console.log('  x Token budget exceeded after planning: ' + pc.remaining + '/' + pc.limit);
       await store.createEvent({ id: runId + '-ev-plan-post-exceeded', runId, eventType: 'token_budget_exceeded', eventData: { policyType: 'codex_plan', remaining: pc.remaining, limit: pc.limit } });
       console.log('  Plan is NOT approvable.');
-      await store.close();
-      return;
+      return false;
     }
 
     if (planResult.errors.length > 0) writeFileSync(resolve(planDir, runId + '_plan-errors.txt'), planResult.errors.join('\n'), 'utf-8');
@@ -592,8 +589,7 @@ async function handleStructuredPlan(request: string, projectPath: string, option
       console.log('  x Codex planning FAILED: ' + planResult.errors.join('; '));
       console.log('  Diagnostics: ' + planDir);
       console.log('  Plan is NOT approvable.');
-      await store.close();
-      return;
+      return false;
     }
 
     const writeDependencyAdditions = normalizeStructuredPlanWriteConflicts(planResult.plan);
@@ -603,53 +599,21 @@ async function handleStructuredPlan(request: string, projectPath: string, option
       console.log('  x Codex output schema invalid:');
       for (const e of vErr) console.log('    - ' + e);
       console.log('  Plan is NOT approvable.');
+      return false;
+    }
+
+    if (writeDependencyAdditions.length > 0) {
+      writeFileSync(resolve(planDir, runId + '_write-dependencies.json'), JSON.stringify(writeDependencyAdditions, null, 2), 'utf-8');
+    }
+    await persistPlanToStore(store, runId, projectRoot, request, planResult.plan, now, planDir, writeDependencyAdditions);
+    planned = true;
+    return true;
+  } finally {
+    try {
+      if (created && !planned) await store.updateRunStatus(runId, 'failed', new Date().toISOString());
+    } finally {
       await store.close();
-      return;
     }
-
-    if (writeDependencyAdditions.length > 0) {
-      writeFileSync(resolve(planDir, runId + '_write-dependencies.json'), JSON.stringify(writeDependencyAdditions, null, 2), 'utf-8');
-    }
-    await persistPlanToStore(store, runId, projectRoot, request, planResult.plan, now, planDir, governanceEnabled, writeDependencyAdditions);
-    await store.close();
-  } else {
-    // ── M2 path: governance=false — call Brain first, only create store after valid plan ──
-    const brain = new CodexCliBrain({ workDir: projectRoot, sessionDir: planDir, allowRealPlanning: true, timeoutMs: 300_000 });
-    const planResult = await brain.generatePlan(request, runId);
-
-    if (planResult.errors.length > 0) writeFileSync(resolve(planDir, runId + '_plan-errors.txt'), planResult.errors.join('\n'), 'utf-8');
-    if (planResult.rawOutput) writeFileSync(resolve(planDir, runId + '_plan-output.txt'), planResult.rawOutput, 'utf-8');
-
-    if (!planResult.plan) {
-      console.log('  x Codex planning FAILED: ' + planResult.errors.join('; '));
-      console.log('  Diagnostics: ' + planDir);
-      console.log('  Plan is NOT approvable.');
-      // M2 invariant: NO store created, NO run, NO ledger, NO events
-      return;
-    }
-
-    const writeDependencyAdditions = normalizeStructuredPlanWriteConflicts(planResult.plan);
-    const vErr = validateStructuredPlan(planResult.plan);
-    if (vErr.length > 0) {
-      writeFileSync(resolve(planDir, runId + '_plan-schema-errors.txt'), vErr.join('\n'), 'utf-8');
-      console.log('  x Codex output schema invalid:');
-      for (const e of vErr) console.log('    - ' + e);
-      console.log('  Plan is NOT approvable.');
-      // M2 invariant: NO store created
-      return;
-    }
-
-    if (writeDependencyAdditions.length > 0) {
-      writeFileSync(resolve(planDir, runId + '_write-dependencies.json'), JSON.stringify(writeDependencyAdditions, null, 2), 'utf-8');
-    }
-    // Plan valid → now create store/run/stages/tasks
-    const privacyService2 = PrivacyService.create({ projectRoot });
-    const store = SqliteStateStore.create(config.path, privacyService2);
-    const runner = new SqliteMigrationRunner(config, store.getDatabase());
-    runner.applyPending();
-    await store.createRun({ id: runId, projectId: runtime.projectConfig.projectId, projectRoot, requestText: request, status: 'planning', executionConfigSnapshot, createdAt: now, updatedAt: now });
-    await persistPlanToStore(store, runId, projectRoot, request, planResult.plan, now, planDir, governanceEnabled, writeDependencyAdditions);
-    await store.close();
   }
 }
 
@@ -662,7 +626,7 @@ function isSafeDemoFile(value: string): boolean {
 /** Persist a validated plan to the store: stages, tasks, events, G1 approvals. */
 async function persistPlanToStore(
   store: SqliteStateStore, runId: string, projectRoot: string, request: string,
-  plan: StructuredPlan, now: string, planDir: string, governanceEnabled: boolean,
+  plan: StructuredPlan, now: string, planDir: string,
   writeDependencyAdditions: unknown[] = [],
 ): Promise<void> {
   // 为每个 task 生成 run-scoped 唯一 ID
@@ -687,39 +651,37 @@ async function persistPlanToStore(
     }
   }
 
+  // ── M4: G1 Decision Gate ──
+  const isReal = !isDisposableProject(projectRoot);
+  const findings = assessG1Risk(plan, isReal);
+  const decisions = await createG1Approvals(store, runId, plan, isReal);
+
+  // Publish the plan only after the approval records have been persisted.
   await store.createEvent({
     id: runId + '-ev-plan', runId, eventType: 'plan_created',
     eventData: { request, automaticWriteDependencies: writeDependencyAdditions },
   });
 
-  // ── M4: G1 Decision Gate ──
-  if (governanceEnabled) {
-    const isReal = !isDisposableProject(projectRoot);
-    const findings = assessG1Risk(plan, isReal);
-    const decisions = await createG1Approvals(store, runId, plan, isReal);
-
+  console.log('');
+  console.log('  ══ M4 治理: G1 风险评估 ══');
+  const worstFinding = findings.find((f) => f.severity === 'critical')
+    || findings.find((f) => f.severity === 'high' && f.requiresApproval)
+    || findings.find((f) => f.severity === 'medium' && f.requiresApproval);
+  console.log('  综合风险: ' + (worstFinding ? worstFinding.severity : (plan.riskAssessment?.level || 'low')));
+  for (const f of findings) {
+    const icon = f.requiresApproval ? '\u26a0' : '\u2139';
+    console.log('  ' + icon + ' [' + f.severity + '] ' + f.category + ': ' + f.detail.substring(0, 80));
+  }
+  if (decisions.length > 0) {
     console.log('');
-    console.log('  ══ M4 治理: G1 风险评估 ══');
-    const worstFinding = findings.find((f) => f.severity === 'critical')
-      || findings.find((f) => f.severity === 'high' && f.requiresApproval)
-      || findings.find((f) => f.severity === 'medium' && f.requiresApproval);
-    console.log('  综合风险: ' + (worstFinding ? worstFinding.severity : (plan.riskAssessment?.level || 'low')));
-    for (const f of findings) {
-      const icon = f.requiresApproval ? '\u26a0' : '\u2139';
-      console.log('  ' + icon + ' [' + f.severity + '] ' + f.category + ': ' + f.detail.substring(0, 80));
+    console.log('  待确认审批 (' + decisions.length + '):');
+    for (const d of decisions) {
+      console.log('    ' + d.id + ' \u2014 ' + d.decisionType + ' [pending]');
     }
-    if (decisions.length > 0) {
-      console.log('');
-      console.log('  待确认审批 (' + decisions.length + '):');
-      for (const d of decisions) {
-        console.log('    ' + d.id + ' \u2014 ' + d.decisionType + ' [pending]');
-      }
-      console.log('');
-      console.log('  逐项确认:  brainctl approve ' + runId + ' --approve <decision-id>');
-      console.log('  批量确认 (仅 low-risk): brainctl approve ' + runId + ' --auto');
-    } else {
-      console.log('  \u2713 无待确认审批，可直接批准。');
-    }
+    console.log('');
+    console.log('  逐项确认:  brainctl approve ' + runId + ' --approve <decision-id>');
+  } else {
+    console.log('  \u2713 无待确认审批，可直接批准。');
   }
 
   console.log('');
@@ -739,6 +701,6 @@ async function persistPlanToStore(
   console.log('  Risk: ' + plan.riskAssessment.level);
   for (const note of plan.riskAssessment.notes) console.log('    - ' + note);
   console.log('');
-  console.log('  Use "brainctl approve ' + runId + '" to start.');
+  console.log('  请在目标项目中运行 brainctl status ' + runId + ' 核对计划和待审批项。');
   console.log('  Plan logs: ' + planDir);
 }

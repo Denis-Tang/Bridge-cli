@@ -1,6 +1,6 @@
 # 系统设计总览
 
-更新日期：2026-08-02
+更新于 2026-12-12
 
 ## 总体架构
 
@@ -8,10 +8,10 @@
 User / Codex Desktop
         |
         v
-brainctl submit / approve / resume / recover / reconcile
+bridge plan / run / resume / recover / reconcile
         |
         v
-Orchestrator
+StageScheduler
   |-- Codex Brain + Structured Plan Validator
   |-- DAG Scheduler (strict stage barrier + rolling concurrency)
   |-- BudgetTracker / PostWorkerHandler / StageIntegrationCoordinator
@@ -21,8 +21,28 @@ Orchestrator
   |-- Task/Stage Quality Gates
   |-- Codex CLI Reviewer
   |-- Pause/Recovery/Reconciliation services
-  `-- localhost-only read-only Dashboard
+  `-- SQLite read-only queries <- status / Dashboard
 ```
+
+## 代码入口和约束
+
+| 改动目标 | 入口 | 需要保持的行为 |
+|---|---|---|
+| 规划和启动 | `cli/commands/submit.ts`、`run-command.ts`、`run-config.ts` | 计划发布前写好任务和审批。批准与恢复共享项目定位、权限校验、配置快照、预检与退出码 |
+| 调度 | `core/stage-scheduler.ts` | 阶段屏障、就绪队列、并发上限、重试次数和阶段合并 |
+| 单次任务 | `core/attempt-runner.ts` | 首次执行、返工和恢复进入同一后处理流程，在统一的退出路径决定是否保留锁 |
+| 调用与审查 | `core/attempt-prompt.ts`、`pi-invocation.ts`、`post-worker-handler.ts` | 分别组织上下文、执行 Pi 调用、验证产物并审查。审查器暂不可用时保留已完成的工作与锁 |
+| 复用已有提交 | `core/recovery.ts`、`resume-evidence.ts`、`recovery-paths.ts` | 手工与自动接纳共享证据校验。恢复时再次验证 Git 现场、路径锁和提交身份 |
+| 持久化 | `state/sqlite-store.ts`、`sqlite-*.ts` | 同一连接按职责拆分行映射、状态转换、锁、暂停、审批、资源、账本、配额和一致性检查。按事务边界调用同步函数 |
+| 观察运行 | `core/status-snapshot.ts` | 状态查询和 Dashboard 只读，共用资源采样和暂停判断，提示中不会预先授权修改项目 |
+
+批准计划时，`startApprovedRun` 在同一个 SQLite 写事务内复核 G1、计划发布记录和同项目活动运行，更新运行、首阶段并写入审批事件。重复启动、并发抢占或首阶段不匹配会回滚。只有调度返回且运行状态为 `completed` 时，执行命令才报告完成。
+
+### 离线恢复演示
+
+`bridge demo` 在隔离的临时项目中启动 `cli/demo-project.ts` 对应的编译程序。它使用固定任务、内存注入的模拟施工器和一次审查故障，真实执行 Git、SQLite 和金额格式测试，随后退出。主程序重新读取 `status --json`，只在该演示项目内确认记录并通过正常 `resume` 命令完成本地规则审查与合并。`--pause` 模式由用户接管，演示不会自行确认。最后核对执行记录、送审提交、合并历史和 CSV 输出。
+
+安装包仅携带运行所需的 JavaScript、两份 JSON Schema、SQL 迁移和 npm 随附文件。Schema 使用模块相对路径导入。CI 的 `npm run check:package` 在独立目录安装打包产物，验证空库只读、模拟中断、过期确认、工作树改动和恢复后复用原提交。
 
 ## 角色边界
 
@@ -45,7 +65,7 @@ Orchestrator
 
 - SQLite 是唯一状态事实源；所有关键状态更新使用显式状态机和 CAS／专用事务。
 - Stage 是严格屏障，同 Stage 内按依赖就绪滚动补位并发。
-- 在 Provider spawn 前原子预留最坏金额；未知实际用量不会按 0 释放。
+- 在 Provider 启动前原子预留最坏单次调用配额。未知用量不会按 0 释放，配额不代表货币金额。
 - 记录不可变 attempt provenance，在恢复时核对 base/branch/worktree/commit/changed-files hash。
 - 对实际 diff 做 allowed/forbidden scope、completion evidence、actual-path claim、质量门和 Review。
 - 取消使用 checkpoint 与进程树终止；reconcile 默认只读，只有 `--apply` 才执行保守修复。

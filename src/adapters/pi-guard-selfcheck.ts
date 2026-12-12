@@ -94,7 +94,7 @@ function readMarker(markerPath: string): string | null {
 export function detectPiVersion(piCommand: string): string | null {
   try {
     const resolved = resolveWindowsCliCommand(piCommand, ['--version']);
-    const out = execFileSync(resolved.command, [...resolved.args, '--version'], {
+    const out = execFileSync(resolved.command, resolved.args, {
       stdio: 'pipe', encoding: 'utf-8', timeout: 10_000, windowsHide: true,
     });
     const m = out.trim().match(/\d+\.\d+\.\d+/);

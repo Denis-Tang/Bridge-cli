@@ -256,6 +256,8 @@ export type StateQueryStore = Pick<StateStore,
   | 'listTasks'
   | 'listTasksByStage'
   | 'getStage'
+  | 'getActivePauseForStage'
+  | 'getLatestReconciliationReport'
   | 'listStages'
   | 'getAttempt'
   | 'listAttempts'
@@ -269,8 +271,14 @@ export type StateQueryStore = Pick<StateStore,
   | 'listIntegrationBatches'
   | 'listEvents'
   | 'getPendingApprovals'
+  | 'listApprovalDecisions'
   | 'listCostReservations'
->;
+> & {
+  /** Up to ten runs across all projects, most recent first. */
+  listRecentRuns(): Promise<RunRecord[]>;
+  /** Every non-terminal run for the exact absolute project root. */
+  listOpenRunsForProject(projectRoot: string): Promise<RunRecord[]>;
+};
 
 // ══════════════════════════════════════════════════════════════
 // M3 Input Types

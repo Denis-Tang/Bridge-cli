@@ -1,16 +1,17 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { buildImplementationPrompt } from '../../src/core/attempt-prompt.js';
 import { pauseStage, resolveStagePause } from '../../src/core/pause-service.js';
 import { SqliteMigrationRunner } from '../../src/state/sqlite-migration-runner.js';
 import { SqliteStateStore } from '../../src/state/sqlite-store.js';
 import {
-  StageScheduler,
   shouldAllowApprovedProductDecisionRetry,
   shouldCreateTokenBudgetPause,
 } from '../../src/core/stage-scheduler.js';
 import type { PauseRecord } from '../../src/types/pause-types.js';
+import type { StructuredTaskSpec } from '../../src/types/m2-types.js';
 
 let root: string;
 let store: SqliteStateStore;
@@ -339,7 +340,32 @@ describe('token-budget post-check precedence', () => {
   });
 });
 
-describe('resolved product_decision retry prompt', () => {
+describe('attempt prompts', () => {
+  const spec: StructuredTaskSpec = {
+    taskId: 'task-retry', stageNumber: 1, title: 'retry', goal: 'Original goal',
+    estimatedWritePaths: ['src/'], allowedPaths: ['src/'], forbiddenPaths: [],
+    dependencies: [], contextFiles: [], acceptanceChecks: [], allowedCommands: [],
+    riskLevel: 'low', productDecisionsLocked: true, expectedOutputs: [],
+    heavyCommandSlotsRequired: 0, timeoutSeconds: 60,
+  };
+
+  it('bounds context summaries, omits sensitive contents and audits overflow', async () => {
+    writeFileSync(join(root, 'guide.md'), 'START-EXTRA');
+    writeFileSync(join(root, '.env'), 'HIDDEN');
+    const { prompt } = await buildImplementationPrompt({
+      store, mode: 'token-efficient', config: { taskPacketMaxContextFiles: 2, taskPacketMaxContextChars: 5 },
+      nextEventId: (runId, prefix) => `${runId}-${prefix}`,
+      spec: { ...spec, contextFiles: ['guide.md', '.env', 'overflow.md'] },
+      worktreePath: root, previousAttempt: null, diffBaseCommit: 'base-commit',
+      runId: 'run-pause', stageId: 'stage-pause', attemptId: 'att-initial',
+    });
+
+    expect(prompt).toContain('START…');
+    expect(prompt).not.toMatch(/EXTRA|HIDDE|overflow\.md/);
+    const events = await store.listEvents('run-pause', 'minimal_task_packet_built');
+    expect(JSON.parse(events[0].eventDataJson!)).toEqual({ contextFiles: 2, overflowCount: 1, promptChars: prompt.length });
+  });
+
   it('preserves the original failure and includes the bounded approved answer', async () => {
     const now = new Date().toISOString();
     await store.createTask({
@@ -352,37 +378,23 @@ describe('resolved product_decision retry prompt', () => {
     await store.updateAttemptResult('att-retry', {
       exitReason: 'product_decision: needs product choice',
     });
+    const answer = 'APPROVED ANSWER 123'.padEnd(800, 'x');
     await createResolvedProductDecisionPause(
-      'att-retry', 'APPROVED ANSWER 123', 'task-retry', '2026-08-02T00:00:01.000Z',
+      'att-retry', answer + 'OVERFLOW', 'task-retry', '2026-08-02T00:00:01.000Z',
     );
 
-    const scheduler = new StageScheduler(store, {
-      projectRoot: root,
-      executionMode: 'token-efficient',
-      maxReworkCount: 2,
-      allowRealWorker: false,
-    });
-    const spec = {
-      taskId: 'task-retry',
-      title: 'retry',
-      goal: 'Original goal',
-      estimatedWritePaths: ['src/'],
-      allowedPaths: ['src/'],
-      forbiddenPaths: [],
-      dependencies: [],
-      contextFiles: [],
-    };
-    const { prompt } = await (scheduler as any).buildImplementationPrompt(
+    const { prompt } = await buildImplementationPrompt({
+      store, config: {}, mode: 'token-efficient',
+      nextEventId: (runId, prefix) => `${runId}-${prefix}`,
       spec,
-      join(root, 'missing-worktree'),
-      await store.getAttempt('att-retry'),
-      'base-commit',
-      'run-pause',
-      'stage-pause',
-      'att-retry-next',
-    );
+      worktreePath: join(root, 'missing-worktree'),
+      previousAttempt: await store.getAttempt('att-retry'),
+      diffBaseCommit: 'base-commit',
+      runId: 'run-pause', stageId: 'stage-pause', attemptId: 'att-retry-next',
+    });
 
     expect(prompt).toContain('product_decision: needs product choice');
-    expect(prompt).toContain('APPROVED ANSWER 123');
+    expect(prompt).toContain(answer);
+    expect(prompt).not.toContain('OVERFLOW');
   });
 });

@@ -1,58 +1,12 @@
 #!/usr/bin/env node
-/**
- * validate-real-provider-ab-report.mjs
- *
- * Offline CLI validator for Real Provider A/B result reports.
- *
- * Usage:
- *   node tools/validate-real-provider-ab-report.mjs --report <path-to-json>
- *
- * Constraints:
- *   - No npm dependencies (Node.js built-in APIs only).
- *   - No network access.
- *   - Does not read environment variables.
- *   - Does not write project files.
- *   - Does not echo sensitive free text from the report.
- *
- * Output:
- *   - On failure: lists failures by mode/repeat + JSON field path + category.
- *   - On success: compact summary with medians/ranges and gate statuses.
- *   - Exit code 0 = PASS, 1 = FAIL, 2 = usage error.
- */
-
+// Offline only. Check the reported metrics and path syntax, never open evidence
+// or echo free text. Provider provenance and pre-gates require separate review.
 import { readFileSync } from "node:fs";
-import { resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import schema from "../docs/REAL-PROVIDER-AB-RESULT-TEMPLATE.json" with { type: "json" };
+import { syntheticReport } from "./ab-demo.mjs";
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-const FAILURE_CATEGORIES = {
-  SCHEMA: "schema_violation",
-  MISSING_MODE: "missing_mode",
-  INSUFFICIENT_REPEATS: "insufficient_repeats",
-  FINGERPRINT_MISMATCH: "fingerprint_mismatch",
-  CORRECTNESS_FAIL: "correctness_fail",
-  TOKEN_CLASSIFICATION_MIXED: "token_classification_mixed",
-  TOKEN_CLASSIFICATION_MISMATCH: "token_classification_mismatch",
-  FIELD_INVALID: "missing_or_invalid",
-  EFFICIENCY_GATE_FAIL: "efficiency_gate_fail",
-  CROSS_MODE_INCONSISTENCY: "cross_mode_inconsistency",
-};
-
-const MODES = ["sequential-baseline", "default-orchestrated", "token-efficient"];
-
-const CORRECTNESS_KEYS = [
-  "runStatus",
-  "stageStatus",
-  "allTasksMerged",
-  "targetBranchContentCorrect",
-  "hasConflict",
-  "hasPaused",
-  "hasWaitingDecision",
-  "hasMergeBlocked",
-  "hasLeftoverWorktree",
-];
-
+const MODES = schema.properties.runs.items.properties.mode.enum;
+const THRESHOLD = 0.30;
 const CORRECTNESS_PASS_MAP = {
   runStatus: "completed",
   stageStatus: "completed",
@@ -65,650 +19,221 @@ const CORRECTNESS_PASS_MAP = {
   hasLeftoverWorktree: false,
 };
 
-const TOKEN_STATUSES = ["confirmed", "estimated", "unavailable", "synthetic"];
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+const isCount = (v) => Number.isSafeInteger(v) && v >= 0;
 
-function median(arr) {
-  const sorted = [...arr].sort((a, b) => a - b);
+function isDateTime(value) {
+  const match = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value);
+  // Date.parse normalizes invalid dates like Feb 30. Verify the local calendar
+  // date separately so a legitimate timezone offset can cross a day boundary.
+  return match && Number.isFinite(Date.parse(value)) && new Date(match[1]).toISOString().slice(0, 10) === match[1];
+}
+
+// Use the checked-in template as the single source for required fields,
+// allowed values and path patterns. Only its small set of schema keywords is
+// needed here so the validator still runs before npm ci.
+function validate(value, rule, path, fail) {
+  const invalid = () => fail(path || "/", "missing_or_invalid");
+  if (rule.enum && !rule.enum.includes(value)) return invalid();
+  switch (rule.type) {
+    case "object":
+      if (!isObject(value)) return invalid();
+      if (!rule.additionalProperties && Object.keys(value).some((key) => !Object.hasOwn(rule.properties, key))) {
+        fail(path || "/", "schema_violation"); // never print an unknown key
+      }
+      for (const key of Object.keys(rule.properties)) {
+        if (!Object.hasOwn(value, key) && !rule.required.includes(key)) continue;
+        validate(value[key], rule.properties[key], path + "/" + key, fail);
+      }
+      break;
+    case "array":
+      if (!Array.isArray(value)) return invalid();
+      if (value.length < rule.minItems) fail(path, path === "/runs" ? "insufficient_repeats" : "missing_or_invalid");
+      value.forEach((item, i) => validate(item, rule.items, path + "[" + i + "]", fail));
+      break;
+    case "string":
+      if (typeof value !== "string" || !value.trim() || value.length < rule.minLength || value.length > rule.maxLength ||
+          (rule.pattern && (!new RegExp(rule.pattern).test(value) || value.includes("//"))) ||
+          (rule.format === "date-time" && !isDateTime(value))) invalid();
+      break;
+    case "integer":
+      if (!Number.isSafeInteger(value) || value < rule.minimum) invalid();
+      break;
+    case "number":
+      if (!Number.isFinite(value) || value < rule.minimum) invalid();
+      break;
+    case "boolean":
+      if (typeof value !== "boolean") invalid();
+      break;
+    default:
+      fail(path, "schema_violation");
+  }
+}
+
+function median(sorted) {
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return sorted.length % 2 ? sorted[mid] : sorted[mid - 1] / 2 + sorted[mid] / 2;
 }
 
-function range(arr) {
-  return { min: Math.min(...arr), max: Math.max(...arr) };
+// Never drop a failed run or substitute zero for absent or unverified data.
+function stats(runs, get, check = isCount) {
+  const values = runs.map(get);
+  if (!values.length || !values.every(check)) return null;
+  values.sort((a, b) => a - b);
+  return { median: median(values), min: values[0], max: values.at(-1) };
 }
 
-function formatRatio(value) {
-  return `${(value * 100).toFixed(1)}%`;
+function summarize(group, classification) {
+  const runs = group.filter((r) => r.correctness?.runStatus !== "cancelled");
+  const usage = (provider, key) => stats(runs, (r) =>
+    classification && r.usage?.[provider]?.status === classification ? r.usage[provider][key] : null);
+  return {
+    repeats: group.length,
+    failed: runs.filter((r) => Object.entries(CORRECTNESS_PASS_MAP).some(([k, v]) => r.correctness?.[k] !== v)).length,
+    cancelled: group.length - runs.length,
+    wallTimeMs: stats(runs, (r) => r.timing?.wallTimeMs),
+    retryCount: stats(runs, (r) => r.timing?.retryCount),
+    failureCount: stats(runs, (r) => r.timing?.failureCount),
+    recoveryTimeMs: stats(runs, (r) => r.timing?.recoveryTimeMs),
+    codexInputTokens: usage("codex", "inputTokens"),
+    codexOutputTokens: usage("codex", "outputTokens"),
+    codexCacheTokens: usage("codex", "cacheTokens"),
+    codexCallCount: usage("codex", "callCount"),
+    piInputTokens: usage("pi", "inputTokens"),
+    piOutputTokens: usage("pi", "outputTokens"),
+    piCacheTokens: usage("pi", "cacheTokens"),
+    totalTokens: stats(runs, (r) => classification && r.usage?.totalTokensStatus === classification ? r.usage.totalTokens : null),
+    weightedCost: stats(runs, (r) => classification && r.cost?.status === classification ? r.cost.weightedCost : null, (v) => Number.isFinite(v) && v >= 0),
+  };
 }
 
-/**
- * Collect validation failures. Each failure is { mode, repeat, path, category }.
- * mode and repeat are null when the failure is report-level.
- */
-class FailureCollector {
-  constructor() {
-    this.failures = [];
+function compare(report, demo) {
+  const failures = [];
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const fail = (path, category) => {
+    const match = /^\/runs\[(\d+)\]/.exec(path);
+    const run = match && runs[match[1]];
+    const mode = MODES.includes(run?.mode) ? run.mode : null;
+    const repeat = isCount(run?.repeatNumber) ? run.repeatNumber : null;
+    failures.push({ mode, repeat, path, category });
+  };
+  validate(report, schema, "", fail);
+  const classification = report?.reportMeta?.dataClassification;
+  const dataClassification = ["confirmed", "synthetic"].includes(classification) ? classification : null;
+  const modes = {};
+  const runIds = new Set();
+  const rounds = new Set();
+  const first = runs.find(isObject);
+  for (const [i, run] of runs.entries()) {
+    if (!isObject(run)) continue;
+    const prefix = "/runs[" + i + "]";
+    if (runIds.has(run.runId)) fail(prefix + "/runId", "duplicate_run");
+    runIds.add(run.runId);
+    if (MODES.includes(run.mode) && isCount(run.repeatNumber)) {
+      const key = run.mode + "/" + run.repeatNumber;
+      if (rounds.has(key)) fail(prefix + "/repeatNumber", "duplicate_repeat");
+      rounds.add(key);
+    }
+    for (const key of ["taskFingerprint", "qualityGateFingerprint", "acceptanceFingerprint"]) {
+      if (run[key] !== first[key]) fail(prefix + "/" + key, "fingerprint_mismatch");
+    }
+    for (const key of ["model", "providerVersion"]) {
+      if (run.modelInfo?.[key] !== first.modelInfo?.[key]) fail(prefix + "/modelInfo/" + key, "cross_mode_inconsistency");
+    }
+    const { codex, pi, totalTokens, totalTokensStatus } = run.usage ?? {};
+    if (codex?.callCount === 0 && [codex.inputTokens, codex.outputTokens, codex.cacheTokens].some((v) => isCount(v) && v > 0)) {
+      fail(prefix + "/usage/codex/callCount", "inconsistent_calls");
+    }
+    // Cached tokens may already be included in input. Only enforce the lower bound.
+    const counts = [codex?.inputTokens, codex?.outputTokens, pi?.inputTokens, pi?.outputTokens];
+    if (isCount(totalTokens) && counts.every(isCount) && totalTokens < counts.reduce((a, b) => a + b)) {
+      fail(prefix + "/usage/totalTokens", "inconsistent_total");
+    }
+    const labels = [codex?.status, pi?.status, totalTokensStatus, run.cost?.status];
+    if (new Set(labels).size > 1) fail(prefix + "/usage/*/status", "token_classification_mixed");
+    else if (labels[0] !== dataClassification) fail(prefix + "/usage/*/status", "token_classification_mismatch");
   }
-
-  add(mode, repeat, path, category) {
-    this.failures.push({ mode, repeat, path, category });
-  }
-
-  get count() {
-    return this.failures.length;
-  }
-
-  /**
-   * Print failures conservatively: no free text from report.
-   * Format: "{mode} repeat #{n}: {path} — {category}"
-   */
-  print() {
-    for (const f of this.failures) {
-      const modePart = f.mode ? `${f.mode}` : "report";
-      const repeatPart = f.repeat !== null ? ` repeat #${f.repeat}` : "";
-      console.log(`${modePart}${repeatPart}: ${f.path} — ${f.category}`);
-    }
-  }
-}
-
-// ─── Schema-Level Validation ─────────────────────────────────────────────────
-
-function validateType(value, expected, path, mode, repeat, failures) {
-  if (expected === "integer") {
-    if (!Number.isInteger(value)) {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  } else if (expected === "number") {
-    if (typeof value !== "number" || Number.isNaN(value)) {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  } else if (expected === "boolean") {
-    if (typeof value !== "boolean") {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  } else if (expected === "string") {
-    if (typeof value !== "string") {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  } else if (expected === "array") {
-    if (!Array.isArray(value)) {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  } else if (expected === "object") {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-      return false;
-    }
-  }
-  return true;
-}
-
-function validateRequired(obj, required, path, mode, repeat, failures) {
-  let ok = true;
-  for (const key of required) {
-    if (!(key in obj) || obj[key] === undefined || obj[key] === null) {
-      failures.add(mode, repeat, `${path}/${key}`, FAILURE_CATEGORIES.FIELD_INVALID);
-      ok = false;
-    }
-  }
-  return ok;
-}
-
-function validateEnum(value, allowed, path, mode, repeat, failures) {
-  if (!allowed.includes(value)) {
-    failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-    return false;
-  }
-  return true;
-}
-
-function validatePattern(value, pattern, path, mode, repeat, failures) {
-  const re = new RegExp(pattern);
-  if (!re.test(value)) {
-    failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-    return false;
-  }
-  return true;
-}
-
-function validateMinimum(value, min, path, mode, repeat, failures) {
-  if (value < min) {
-    failures.add(mode, repeat, path, FAILURE_CATEGORIES.FIELD_INVALID);
-    return false;
-  }
-  return true;
-}
-
-/**
- * Validate a single run object against the schema definition.
- * Uses the schema template's property definitions for structural checks.
- */
-function validateRunSchema(run, mode, repeatNum, failures) {
-  const prefix = `/runs[${repeatNum - 1}]`;
-  let ok = true;
-
-  // Required top-level fields
-  const runRequired = [
-    "runId", "mode", "repeatNumber", "timestamp", "modelInfo",
-    "taskFingerprint", "qualityGateFingerprint", "acceptanceFingerprint",
-    "correctness", "usage", "cost", "timing", "evidencePaths",
-  ];
-  if (!validateRequired(run, runRequired, prefix, mode, repeatNum, failures)) {
-    ok = false;
-  }
-
-  // mode enum
-  if (!validateEnum(run.mode, MODES, `${prefix}/mode`, mode, repeatNum, failures)) {
-    ok = false;
-  }
-
-  // repeatNumber type and minimum
-  if (
-    !validateType(run.repeatNumber, "integer", `${prefix}/repeatNumber`, mode, repeatNum, failures) ||
-    !validateMinimum(run.repeatNumber, 1, `${prefix}/repeatNumber`, mode, repeatNum, failures)
-  ) {
-    ok = false;
-  }
-
-  // Fingerprints (SHA-256 hex)
-  for (const fp of ["taskFingerprint", "qualityGateFingerprint", "acceptanceFingerprint"]) {
-    if (typeof run[fp] === "string") {
-      if (!validatePattern(run[fp], "^[a-f0-9]{64}$", `${prefix}/${fp}`, mode, repeatNum, failures)) {
-        ok = false;
-      }
-    }
-  }
-
-  // modelInfo
-  if (run.modelInfo && typeof run.modelInfo === "object" && !Array.isArray(run.modelInfo)) {
-    const miRequired = ["model", "providerVersion", "environmentType"];
-    validateRequired(run.modelInfo, miRequired, `${prefix}/modelInfo`, mode, repeatNum, failures);
-    if (run.modelInfo.environmentType !== undefined) {
-      validateEnum(run.modelInfo.environmentType, ["disposable"], `${prefix}/modelInfo/environmentType`, mode, repeatNum, failures);
-    }
-  }
-
-  // correctness
-  if (run.correctness && typeof run.correctness === "object" && !Array.isArray(run.correctness)) {
-    validateRequired(run.correctness, CORRECTNESS_KEYS, `${prefix}/correctness`, mode, repeatNum, failures);
-    if (run.correctness.runStatus !== undefined) {
-      validateEnum(run.correctness.runStatus, ["completed", "failed", "cancelled"], `${prefix}/correctness/runStatus`, mode, repeatNum, failures);
-    }
-    if (run.correctness.stageStatus !== undefined) {
-      validateEnum(run.correctness.stageStatus, ["completed", "failed", "partial"], `${prefix}/correctness/stageStatus`, mode, repeatNum, failures);
-    }
-    for (const key of ["allTasksMerged", "targetBranchContentCorrect", "hasConflict", "hasPaused", "hasWaitingDecision", "hasMergeBlocked", "hasLeftoverWorktree"]) {
-      if (run.correctness[key] !== undefined) {
-        validateType(run.correctness[key], "boolean", `${prefix}/correctness/${key}`, mode, repeatNum, failures);
-      }
-    }
-  }
-
-  // usage
-  if (run.usage && typeof run.usage === "object" && !Array.isArray(run.usage)) {
-    validateRequired(run.usage, ["codex", "pi", "totalTokens", "totalTokensStatus"], `${prefix}/usage`, mode, repeatNum, failures);
-    for (const provider of ["codex", "pi"]) {
-      if (run.usage[provider] && typeof run.usage[provider] === "object" && !Array.isArray(run.usage[provider])) {
-        const provReq = provider === "codex"
-          ? ["inputTokens", "outputTokens", "cacheTokens", "callCount", "status"]
-          : ["inputTokens", "outputTokens", "cacheTokens", "status"];
-        validateRequired(run.usage[provider], provReq, `${prefix}/usage/${provider}`, mode, repeatNum, failures);
-        for (const tk of ["inputTokens", "outputTokens", "cacheTokens"]) {
-          if (run.usage[provider][tk] !== undefined) {
-            validateType(run.usage[provider][tk], "integer", `${prefix}/usage/${provider}/${tk}`, mode, repeatNum, failures);
-            validateMinimum(run.usage[provider][tk], 0, `${prefix}/usage/${provider}/${tk}`, mode, repeatNum, failures);
-          }
-        }
-        if (provider === "codex" && run.usage.codex.callCount !== undefined) {
-          validateType(run.usage.codex.callCount, "integer", `${prefix}/usage/codex/callCount`, mode, repeatNum, failures);
-          validateMinimum(run.usage.codex.callCount, 0, `${prefix}/usage/codex/callCount`, mode, repeatNum, failures);
-        }
-        if (run.usage[provider].status !== undefined) {
-          validateEnum(run.usage[provider].status, TOKEN_STATUSES, `${prefix}/usage/${provider}/status`, mode, repeatNum, failures);
-        }
-      }
-    }
-    if (run.usage.totalTokens !== undefined) {
-      validateType(run.usage.totalTokens, "integer", `${prefix}/usage/totalTokens`, mode, repeatNum, failures);
-      validateMinimum(run.usage.totalTokens, 0, `${prefix}/usage/totalTokens`, mode, repeatNum, failures);
-    }
-    if (run.usage.totalTokensStatus !== undefined) {
-      validateEnum(run.usage.totalTokensStatus, TOKEN_STATUSES, `${prefix}/usage/totalTokensStatus`, mode, repeatNum, failures);
-    }
-  }
-
-  // cost
-  if (run.cost && typeof run.cost === "object" && !Array.isArray(run.cost)) {
-    validateRequired(run.cost, ["weightedCost", "status"], `${prefix}/cost`, mode, repeatNum, failures);
-    if (run.cost.weightedCost !== undefined) {
-      validateType(run.cost.weightedCost, "number", `${prefix}/cost/weightedCost`, mode, repeatNum, failures);
-      validateMinimum(run.cost.weightedCost, 0, `${prefix}/cost/weightedCost`, mode, repeatNum, failures);
-    }
-    if (run.cost.status !== undefined) {
-      validateEnum(run.cost.status, TOKEN_STATUSES, `${prefix}/cost/status`, mode, repeatNum, failures);
-    }
-  }
-
-  // timing
-  if (run.timing && typeof run.timing === "object" && !Array.isArray(run.timing)) {
-    validateRequired(run.timing, ["wallTimeMs", "retryCount", "failureCount", "recoveryTimeMs"], `${prefix}/timing`, mode, repeatNum, failures);
-    for (const tk of ["wallTimeMs", "retryCount", "failureCount", "recoveryTimeMs"]) {
-      if (run.timing[tk] !== undefined) {
-        validateType(run.timing[tk], "integer", `${prefix}/timing/${tk}`, mode, repeatNum, failures);
-        validateMinimum(run.timing[tk], 0, `${prefix}/timing/${tk}`, mode, repeatNum, failures);
-      }
-    }
-  }
-
-  // evidencePaths
-  if (run.evidencePaths !== undefined) {
-    if (!validateType(run.evidencePaths, "array", `${prefix}/evidencePaths`, mode, repeatNum, failures)) {
-      ok = false;
-    } else if (run.evidencePaths.length < 1) {
-      failures.add(mode, repeatNum, `${prefix}/evidencePaths`, FAILURE_CATEGORIES.FIELD_INVALID);
-      ok = false;
-    } else {
-      for (let i = 0; i < run.evidencePaths.length; i++) {
-        const ep = run.evidencePaths[i];
-        if (typeof ep !== "string") {
-          failures.add(mode, repeatNum, `${prefix}/evidencePaths[${i}]`, FAILURE_CATEGORIES.FIELD_INVALID);
-          ok = false;
-        } else {
-          // Must be relative POSIX path: no backslash, no .., no absolute, must start with evidence/
-          if (
-            ep.includes("\\") ||
-            ep.includes("..") ||
-            /^[A-Za-z]:/.test(ep) ||
-            ep.startsWith("/") ||
-            !ep.startsWith("evidence/")
-          ) {
-            failures.add(mode, repeatNum, `${prefix}/evidencePaths[${i}]`, FAILURE_CATEGORIES.FIELD_INVALID);
-            ok = false;
-          }
-        }
-      }
-    }
-  }
-
-  // timestamp format check (basic)
-  if (typeof run.timestamp === "string") {
-    const ts = Date.parse(run.timestamp);
-    if (Number.isNaN(ts)) {
-      failures.add(mode, repeatNum, `${prefix}/timestamp`, FAILURE_CATEGORIES.FIELD_INVALID);
-      ok = false;
-    }
-  }
-
-  return ok;
-}
-
-// ─── Cross-Run Business Logic ────────────────────────────────────────────────
-
-/**
- * Check that all runs share identical fingerprints.
- */
-function validateFingerprints(runs, failures) {
-  let ok = true;
-  for (const fp of ["taskFingerprint", "qualityGateFingerprint", "acceptanceFingerprint"]) {
-    const values = runs.map((r) => r[fp]).filter(Boolean);
-    if (values.length === 0) continue;
-    const first = values[0];
-    for (let i = 1; i < values.length; i++) {
-      if (values[i] !== first) {
-        failures.add(null, null, `/runs/*/${fp}`, FAILURE_CATEGORIES.FINGERPRINT_MISMATCH);
-        ok = false;
-      }
-    }
-  }
-  return ok;
-}
-
-/**
- * Check that token classification is not mixed within a run
- * and that report-level dataClassification matches every run's status.
- *
- * - dataClassification must exist and be "confirmed" or "synthetic".
- * - Within each run all usage/cost statuses must be identical.
- * - Every run status must equal the report dataClassification.
- * - estimated/unavailable must not appear in a confirmed or synthetic report.
- */
-function validateTokenClassification(runs, reportMeta, failures) {
-  let ok = true;
-
-  // Report-level: dataClassification must exist and be valid
-  const dc = reportMeta?.dataClassification;
-  if (dc === undefined || dc === null) {
-    failures.add(null, null, "/reportMeta/dataClassification", FAILURE_CATEGORIES.TOKEN_CLASSIFICATION_MISMATCH);
-    ok = false;
-  } else if (!["confirmed", "synthetic"].includes(dc)) {
-    failures.add(null, null, "/reportMeta/dataClassification", FAILURE_CATEGORIES.TOKEN_CLASSIFICATION_MISMATCH);
-    ok = false;
-  }
-
-  // If dataClassification is invalid, still check per-run mixing (below)
-  // but skip the per-run matching since there's no valid target.
-  const hasValidDc = dc === "confirmed" || dc === "synthetic";
-
-  for (let i = 0; i < runs.length; i++) {
-    const run = runs[i];
-    const mode = run.mode;
-    const repeatNum = run.repeatNumber;
-    const prefix = `/runs[${i}]`;
-
-    // Gather all status fields for this run
-    const statuses = new Set();
-    if (run.usage?.codex?.status) statuses.add(run.usage.codex.status);
-    if (run.usage?.pi?.status) statuses.add(run.usage.pi.status);
-    if (run.usage?.totalTokensStatus) statuses.add(run.usage.totalTokensStatus);
-    if (run.cost?.status) statuses.add(run.cost.status);
-
-    // All statuses must be identical per run
-    if (statuses.size > 1) {
-      failures.add(mode, repeatNum, `${prefix}/usage/*/status`, FAILURE_CATEGORIES.TOKEN_CLASSIFICATION_MIXED);
-      ok = false;
-      continue; // Skip per-run matching — already mixed internally
-    }
-
-    // If there's a single consistent status for this run, check it against dataClassification
-    if (statuses.size === 1 && hasValidDc) {
-      const runStatus = [...statuses][0];
-      if (runStatus !== dc) {
-        failures.add(mode, repeatNum, `${prefix}/usage/*/status`, FAILURE_CATEGORIES.TOKEN_CLASSIFICATION_MISMATCH);
-        ok = false;
-      }
-    }
-  }
-
-  return ok;
-}
-
-/**
- * Group runs by mode.
- */
-function groupByMode(runs) {
-  const groups = {};
   for (const mode of MODES) {
-    groups[mode] = [];
-  }
-  for (const run of runs) {
-    if (groups[run.mode]) {
-      groups[run.mode].push(run);
+    const group = runs.filter((run) => run?.mode === mode);
+    modes[mode] = summarize(group, dataClassification);
+    if (group.length < 3) fail("/runs/" + mode, group.length ? "insufficient_repeats" : "missing_mode");
+    // Unique positive repeat numbers within 1..n are contiguous in any order.
+    if (group.some((r) => isCount(r.repeatNumber) && r.repeatNumber > group.length)) {
+      fail("/runs/" + mode + "/repeatNumber", "missing_repeat");
     }
   }
-  return groups;
-}
 
-/**
- * Validate mode coverage and repeat counts.
- */
-function validateModeCoverage(groups, failures) {
-  let ok = true;
-  for (const mode of MODES) {
-    if (groups[mode].length === 0) {
-      failures.add(mode, null, "/runs", FAILURE_CATEGORIES.MISSING_MODE);
-      ok = false;
-    } else if (groups[mode].length < 3) {
-      failures.add(mode, null, `/runs (${groups[mode].length} repeats)`, FAILURE_CATEGORIES.INSUFFICIENT_REPEATS);
-      ok = false;
+  // Report failed/cancelled rounds but never award an efficiency pass on them.
+  const comparable = failures.length === 0;
+  for (const [i, run] of runs.entries()) {
+    if (!isObject(run)) continue;
+    for (const [key, expected] of Object.entries(CORRECTNESS_PASS_MAP)) {
+      if (run.correctness?.[key] !== expected) fail("/runs[" + i + "]/correctness/" + key, "correctness_fail");
     }
   }
-  return ok;
+  const correctness = comparable ? !failures.length : null;
+  const reduction = (metric) => {
+    const baseline = modes["sequential-baseline"][metric]?.median;
+    const efficient = modes["token-efficient"][metric]?.median;
+    return comparable && baseline > 0 && efficient != null ? 1 - efficient / baseline : null;
+  };
+  const codexInputReduction = reduction("codexInputTokens");
+  const codexCallReduction = reduction("codexCallCount");
+  const passed = correctness ? [codexInputReduction, codexCallReduction].some((v) => v !== null && v >= THRESHOLD) : null;
+  if (passed === false) fail("/efficiency-gate", "efficiency_gate_fail");
+  if (!demo && dataClassification === "synthetic") fail("/reportMeta/dataClassification", "synthetic_not_real");
+  const status = failures.length ? "FAIL" : demo ? "SYNTHETIC" : "PASS";
+  return { status, dataClassification, correctness, modes,
+    efficiency: { threshold: THRESHOLD, codexInputReduction, codexCallReduction, passed }, failures };
 }
 
-/**
- * Validate correctness gates for each run.
- */
-function validateCorrectness(groups, failures) {
-  let ok = true;
-  for (const mode of MODES) {
-    for (const run of groups[mode]) {
-      for (const key of CORRECTNESS_KEYS) {
-        const actual = run.correctness?.[key];
-        const expected = CORRECTNESS_PASS_MAP[key];
-        if (actual !== expected) {
-          failures.add(mode, run.repeatNumber, `/correctness/${key}`, FAILURE_CATEGORIES.CORRECTNESS_FAIL);
-          ok = false;
-        }
-      }
+const formatRatio = (v) => v === null ? "n/a" : (v * 100).toFixed(1) + "%";
+const gate = (v) => v === null ? "n/a" : v ? "PASS" : "FAIL";
+
+function printSummary(result) {
+  console.log("=== A/B Summary (" + (result.dataClassification ?? "invalid") + ") ===");
+  if (result.dataClassification === "synthetic") console.log("Synthetic fixture only. No provider measurements.");
+  for (const [mode, { repeats, failed, cancelled, ...metrics }] of Object.entries(result.modes)) {
+    console.log(`Mode: ${mode} (${repeats} repeats, ${failed} failed, ${cancelled} cancelled)`);
+    for (const [name, values] of Object.entries(metrics)) {
+      const text = values ? `median=${values.median} range=[${values.min}, ${values.max}]` : "n/a";
+      console.log("  " + name.padEnd(19) + text);
     }
   }
-  return ok;
-}
-
-/**
- * Validate token efficiency gate:
- * token-efficient must show ≥30% reduction in Codex input tokens OR call count
- * relative to sequential baseline median.
- */
-function validateEfficiencyGate(groups, failures) {
-  const THRESHOLD = 0.30;
-
-  const seqRuns = groups["sequential-baseline"];
-  const teRuns = groups["token-efficient"];
-
-  if (seqRuns.length === 0 || teRuns.length === 0) {
-    // Mode coverage failures already reported
-    return false;
+  const e = result.efficiency;
+  console.log("=== Correctness Gate: " + gate(result.correctness) + " ===");
+  console.log("  Codex input reduction: " + formatRatio(e.codexInputReduction));
+  console.log("  Codex call reduction:  " + formatRatio(e.codexCallReduction));
+  console.log("  Efficiency gate: " + gate(e.passed) + " (threshold: " + formatRatio(e.threshold) + ")");
+  for (const f of result.failures) {
+    const label = f.mode && f.repeat ? `${f.mode} repeat #${f.repeat}` : "report";
+    console.log(label + ": " + f.path + " — " + f.category);
   }
-
-  const seqInputTokens = seqRuns.map((r) => r.usage?.codex?.inputTokens ?? 0);
-  const seqCallCounts = seqRuns.map((r) => r.usage?.codex?.callCount ?? 0);
-  const teInputTokens = teRuns.map((r) => r.usage?.codex?.inputTokens ?? 0);
-  const teCallCounts = teRuns.map((r) => r.usage?.codex?.callCount ?? 0);
-
-  const seqMedianTokens = median(seqInputTokens);
-  const seqMedianCalls = median(seqCallCounts);
-  const teMedianTokens = median(teInputTokens);
-  const teMedianCalls = median(teCallCounts);
-
-  const inputReduction = seqMedianTokens > 0
-    ? 1 - teMedianTokens / seqMedianTokens
-    : 0;
-  const callReduction = seqMedianCalls > 0
-    ? 1 - teMedianCalls / seqMedianCalls
-    : 0;
-
-  const inputPass = inputReduction >= THRESHOLD;
-  const callPass = callReduction >= THRESHOLD;
-  const gatePass = inputPass || callPass;
-
-  // Always report the ratios (even on failure) — no sensitive data
-  console.log(`  Codex input reduction: ${formatRatio(inputReduction)} (threshold: ${formatRatio(THRESHOLD)})${inputPass ? " ✓ met" : ""}`);
-  console.log(`  Codex call reduction:   ${formatRatio(callReduction)} (threshold: ${formatRatio(THRESHOLD)})${callPass ? " ✓ met" : ""}`);
-
-  if (!gatePass) {
-    failures.add("token-efficient", null, "/efficiency-gate", FAILURE_CATEGORIES.EFFICIENCY_GATE_FAIL);
-  }
-
-  return gatePass;
-}
-
-/**
- * Compute and print per-mode summary statistics.
- */
-function printSummary(groups) {
-  console.log("");
-  console.log("=== A/B Summary ===");
-  console.log("");
-
-  for (const mode of MODES) {
-    const runs = groups[mode];
-    console.log(`Mode: ${mode} (${runs.length} repeats)`);
-
-    if (runs.length === 0) {
-      console.log("  No runs.");
-      console.log("");
-      continue;
-    }
-
-    const wallTimes = runs.map((r) => r.timing?.wallTimeMs ?? 0);
-    const retries = runs.map((r) => r.timing?.retryCount ?? 0);
-    const failures = runs.map((r) => r.timing?.failureCount ?? 0);
-    const codexInput = runs.map((r) => r.usage?.codex?.inputTokens ?? 0);
-    const codexOutput = runs.map((r) => r.usage?.codex?.outputTokens ?? 0);
-    const codexCalls = runs.map((r) => r.usage?.codex?.callCount ?? 0);
-    const piInput = runs.map((r) => r.usage?.pi?.inputTokens ?? 0);
-    const piOutput = runs.map((r) => r.usage?.pi?.outputTokens ?? 0);
-    const totalTokens = runs.map((r) => r.usage?.totalTokens ?? 0);
-
-    const fmt = (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
-
-    console.log(`  wallTimeMs:        median=${fmt(median(wallTimes))}  range=[${fmt(range(wallTimes).min)}, ${fmt(range(wallTimes).max)}]`);
-    console.log(`  retryCount:        median=${fmt(median(retries))}  range=[${fmt(range(retries).min)}, ${fmt(range(retries).max)}]`);
-    console.log(`  failureCount:      median=${fmt(median(failures))}  range=[${fmt(range(failures).min)}, ${fmt(range(failures).max)}]`);
-    console.log(`  codexInputTokens:  median=${fmt(median(codexInput))}  range=[${fmt(range(codexInput).min)}, ${fmt(range(codexInput).max)}]`);
-    console.log(`  codexOutputTokens: median=${fmt(median(codexOutput))}  range=[${fmt(range(codexOutput).min)}, ${fmt(range(codexOutput).max)}]`);
-    console.log(`  codexCallCount:    median=${fmt(median(codexCalls))}  range=[${fmt(range(codexCalls).min)}, ${fmt(range(codexCalls).max)}]`);
-    console.log(`  piInputTokens:     median=${fmt(median(piInput))}  range=[${fmt(range(piInput).min)}, ${fmt(range(piInput).max)}]`);
-    console.log(`  piOutputTokens:    median=${fmt(median(piOutput))}  range=[${fmt(range(piOutput).min)}, ${fmt(range(piOutput).max)}]`);
-    console.log(`  totalTokens:       median=${fmt(median(totalTokens))}  range=[${fmt(range(totalTokens).min)}, ${fmt(range(totalTokens).max)}]`);
-    console.log("");
-  }
-}
-
-// ─── Main ────────────────────────────────────────────────────────────────────
-
-function parseArgs() {
-  const args = process.argv.slice(2);
-  let reportPath = null;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--report" && i + 1 < args.length) {
-      reportPath = args[i + 1];
-      i++;
-    }
-  }
-  if (!reportPath) {
-    console.error("Usage: node tools/validate-real-provider-ab-report.mjs --report <path-to-json>");
-    process.exit(2);
-  }
-  return reportPath;
+  console.log("=== Overall: " + result.status + " ===");
 }
 
 function main() {
-  const reportPath = parseArgs();
-  const resolvedPath = resolve(reportPath);
-
-  // 1. Read and parse report
+  const args = process.argv.slice(2);
+  const json = args.includes("--json");
+  if (json) args.splice(args.indexOf("--json"), 1);
+  const demo = args.length === 1 && args[0] === "--demo";
+  if (!demo && !(args.length === 2 && args[0] === "--report" && args[1] && !args[1].startsWith("--"))) {
+    console.error("Usage: node tools/validate-real-provider-ab-report.mjs (--report <path-to-json> | --demo) [--json]");
+    return 2;
+  }
   let report;
   try {
-    const raw = readFileSync(resolvedPath, "utf-8");
-    report = JSON.parse(raw);
-  } catch (err) {
-    // Do not echo error message to avoid leaking path content
-    console.error("report: / — schema_violation (unable to read or parse report JSON)");
-    process.exit(1);
+    report = demo ? syntheticReport() : JSON.parse(readFileSync(args[1], "utf8"));
+  } catch {
+    const failure = { path: "/", category: "schema_violation" };
+    if (json) console.log(JSON.stringify({ status: "FAIL", failures: [failure] }));
+    else console.error("report: / — schema_violation (unable to read or parse report JSON)");
+    return 1;
   }
-
-  const failures = new FailureCollector();
-
-  // 2. Validate report-level structure
-  if (typeof report !== "object" || report === null || Array.isArray(report)) {
-    failures.add(null, null, "/", FAILURE_CATEGORIES.SCHEMA);
-    failures.print();
-    console.error(`\n${failures.count} failure(s) found.`);
-    process.exit(1);
-  }
-
-  if (!("reportMeta" in report)) {
-    failures.add(null, null, "/reportMeta", FAILURE_CATEGORIES.FIELD_INVALID);
-  }
-  if (!("runs" in report) || !Array.isArray(report.runs)) {
-    failures.add(null, null, "/runs", FAILURE_CATEGORIES.FIELD_INVALID);
-    failures.print();
-    console.error(`\n${failures.count} failure(s) found.`);
-    process.exit(1);
-  }
-
-  const reportMeta = report.reportMeta || {};
-  const runs = report.runs;
-
-  if (!Array.isArray(runs) || runs.length < 9) {
-    failures.add(null, null, `/runs (${Array.isArray(runs) ? runs.length : 0} total)`, FAILURE_CATEGORIES.INSUFFICIENT_REPEATS);
-  }
-
-  // Validate reportMeta
-  if (reportMeta.dataClassification !== undefined) {
-    if (!["confirmed", "synthetic"].includes(reportMeta.dataClassification)) {
-      failures.add(null, null, "/reportMeta/dataClassification", FAILURE_CATEGORIES.FIELD_INVALID);
-    }
-  }
-  if (reportMeta.reportId !== undefined && typeof reportMeta.reportId !== "string") {
-    failures.add(null, null, "/reportMeta/reportId", FAILURE_CATEGORIES.FIELD_INVALID);
-  }
-
-  // 3. Validate each run schema
-  for (let i = 0; i < runs.length; i++) {
-    const run = runs[i];
-    if (typeof run !== "object" || run === null || Array.isArray(run)) {
-      failures.add(null, null, `/runs[${i}]`, FAILURE_CATEGORIES.SCHEMA);
-      continue;
-    }
-    const mode = MODES.includes(run.mode) ? run.mode : null;
-    const repeatNum = typeof run.repeatNumber === "number" ? run.repeatNumber : i + 1;
-    validateRunSchema(run, mode, repeatNum, failures);
-  }
-
-  // 4. Group by mode
-  const groups = groupByMode(runs);
-
-  // 5. Validate mode coverage
-  const coverageOk = validateModeCoverage(groups, failures);
-
-  // Only proceed with cross-run checks if basic coverage is met
-  if (coverageOk && failures.count === 0) {
-    // 6. Validate fingerprints consistency
-    validateFingerprints(runs, failures);
-
-    // 7. Validate correctness gates
-    validateCorrectness(groups, failures);
-
-    // 8. Validate token classification
-    validateTokenClassification(runs, reportMeta, failures);
-  }
-
-  // 9. Report results
-  if (failures.count > 0) {
-    failures.print();
-    console.error(`\n${failures.count} failure(s) found.`);
-    process.exit(1);
-  }
-
-  // If no schema failures, proceed to efficiency gate and summary
-  // (Re-check coverage for efficiency gate)
-  if (groups["sequential-baseline"].length >= 3 && groups["token-efficient"].length >= 3) {
-    console.log("=== Correctness Gate: PASS ===");
-    console.log("");
-    console.log("=== Efficiency Gate ===");
-    const effOk = validateEfficiencyGate(groups, failures);
-
-    // Check if efficiency gate failures accumulated
-    if (failures.count > 0) {
-      failures.print();
-      console.error(`\n${failures.count} failure(s) found.`);
-      process.exit(1);
-    }
-
-    if (!effOk) {
-      // Efficiency gate failure was already printed
-      process.exit(1);
-    }
-
-    console.log("  Efficiency gate: PASS ✓");
-  }
-
-  // 10. Print summary
-  printSummary(groups);
-
-  console.log("=== Overall: PASS ===");
-  console.log("  Correctness gate: ✓");
-  console.log("  Efficiency gate:  ✓");
-  console.log("  Schema valid:      ✓");
-  process.exit(0);
+  const result = compare(report, demo);
+  if (json) console.log(JSON.stringify(result, null, 2));
+  else printSummary(result);
+  return result.failures.length ? 1 : 0;
 }
 
-main();
+process.exitCode = main();

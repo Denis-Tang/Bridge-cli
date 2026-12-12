@@ -67,9 +67,9 @@ taskFingerprint = SHA-256(稳定排序的 [taskId, inputHash, expectedOutputHash
 
 ### Mode 2：Default Orchestrated（默认编排）
 
-- 使用项目默认编排配置（`execution-mode`、`stage-scheduler`、`bounded-retry` 等全部启用）。
+- 显式使用 `--execution-mode default`，启用阶段调度、逐任务审查和有限重试。
 - 使用默认 cache 策略。
-- 反映项目开箱即用的行为。
+- 当前项目缺省模式是 `token-efficient`。若省略模式参数，第二、三组可能测到相同配置。
 
 ### Mode 3：Token-Efficient（Token 高效）
 

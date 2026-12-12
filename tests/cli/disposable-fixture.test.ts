@@ -25,6 +25,7 @@ function makeFixture(kind: 'node' | 'custom'): string {
   } else {
     writeFileSync(join(root, '.brainctl', 'project.json'), JSON.stringify({
       schemaVersion: 1, projectId: 'custom-fixture', projectRoot: root, defaultBaseBranch: branch,
+      allowedPaths: ['artifacts/'], forbiddenPaths: ['artifacts/private/'],
       qualityGates: { task: [{ name: 'custom-node-check', command: process.execPath, args: ['-e', 'process.exit(0)'], cwd: '.', timeoutMs: 30000 }], stage: [] },
     }));
   }
@@ -34,8 +35,8 @@ function makeFixture(kind: 'node' | 'custom'): string {
   return root;
 }
 
-function runFixture(root: string, file: string) {
-  return spawnSync(process.execPath, [tsxCli, 'src/cli/brainctl.ts', 'submit', 'write demo result', '--project', root, '--local-run', '--demo-fixture', '--demo-file', file], {
+function runFixture(root: string, file: string, ...args: string[]) {
+  return spawnSync(process.execPath, [tsxCli, 'src/cli/brainctl.ts', 'submit', 'write demo result', '--project', root, '--local-run', '--demo-fixture', '--demo-file', file, ...args], {
     cwd: repoRoot,
     encoding: 'utf-8',
     timeout: 120000,
@@ -43,6 +44,24 @@ function runFixture(root: string, file: string) {
 }
 
 describe('disposable project adapters', () => {
+  it.each([
+    ['custom', 'outside.txt', [], 'not in any allowed path'],
+    ['custom', 'artifacts/private/data.txt', [], 'forbidden path'],
+    ['node', 'artifacts/test.txt', ['--worker', 'real-pi'], 'allowedPaths'],
+    ['custom', 'artifacts/test.txt', ['--worker', 'real-pi'], '--reviewer codex-cli'],
+  ] as const)('rejects %s / %s before creating any run artifacts', (kind, file, args, reason) => {
+    const root = makeFixture(kind);
+    try {
+      const result = runFixture(root, file, ...args);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(reason);
+      expect(existsSync(join(root, '.brainctl-dev'))).toBe(false);
+      expect(existsSync(join(root, file))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('GATE-01 and DEMO-01 complete Node and non-npm custom configured gates', () => {
     const nodeRoot = makeFixture('node');
     const customRoot = makeFixture('custom');

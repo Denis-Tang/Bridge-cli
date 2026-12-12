@@ -2,10 +2,10 @@
 // All tests use pure memory / disposable temp dirs. No real Pi/Codex.
 // Never emits real credentials, emails, or user paths.
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { tmpdir, platform } from 'node:os';
+import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 
 import {
@@ -204,10 +204,18 @@ describe('PRIV-03: Log sanitizer covers all secret patterns', () => {
 // ══════════════════════════════════════════════════════════════
 
 describe('PRIV-04: Subprocess receives only allowlisted env vars', () => {
-  it('should include PATH in allowlist', () => {
-    const env = buildSubprocessEnv();
-    expect(env.PATH).toBeDefined();
-    expect(env.SystemRoot).toBeDefined();
+  it('should pass PATH and only forward SystemRoot when set', () => {
+    expect(isAllowedEnvVarName('SystemRoot')).toBe(true);
+    try {
+      vi.stubEnv('SystemRoot', 'C:\\Windows');
+      const env = buildSubprocessEnv();
+      expect(env.PATH).toBeDefined();
+      expect(env.SystemRoot).toBe('C:\\Windows');
+      delete process.env.SystemRoot;
+      expect(buildSubprocessEnv()).not.toHaveProperty('SystemRoot');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('should include provider vars when set', () => {

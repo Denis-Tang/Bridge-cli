@@ -1,13 +1,11 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname, basename, normalize, isAbsolute } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import Ajv, { type ValidateFunction } from 'ajv';
 import addFormats from 'ajv-formats';
+import projectSchema from '../schemas/project-brainctl.schema.json' with { type: 'json' };
 import type { ExecutionMode } from '../types/m2-types.js';
 import type { CostBudgetConfig } from '../types/m4-types.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export interface QualityGateItem {
   name: string;
@@ -105,22 +103,7 @@ export interface ProjectAdapterLoadSuccess {
 
 export type ProjectAdapterLoadResult = ProjectAdapterLoadSuccess | ProjectAdapterLoadError;
 
-function loadSchema(): object {
-  const candidates = [
-    resolve(__dirname, '../schemas/project-brainctl.schema.json'),
-    resolve(__dirname, '../../src/schemas/project-brainctl.schema.json'),
-    resolve(process.cwd(), 'src/schemas/project-brainctl.schema.json'),
-  ];
-  const schemaPath = candidates.find((candidate) => existsSync(candidate));
-  if (!schemaPath) throw new Error('project-brainctl schema file not found');
-  return JSON.parse(readFileSync(schemaPath, 'utf-8'));
-}
-
-function buildAjv(): Ajv {
-  const ajv = new Ajv({ allErrors: true });
-  addFormats(ajv);
-  return ajv;
-}
+let validateProjectConfig: ValidateFunction | undefined;
 
 export function resolveProjectPath(value: string, baseDir?: string): string {
   // If the value is already an absolute path, resolve it (for backward compat)
@@ -317,13 +300,6 @@ function validateMergedConfig(config: ProjectConfig, expectedRoot: string): Arra
 
 export class ProjectAdapter {
   private config: ProjectConfig | null = null;
-  private schema: object;
-  private ajv: Ajv;
-
-  constructor() {
-    this.schema = loadSchema();
-    this.ajv = buildAjv();
-  }
 
   load(projectRoot: string): ProjectConfig {
     const root = resolveProjectPath(projectRoot, process.cwd());
@@ -344,10 +320,9 @@ export class ProjectAdapter {
       throw new Error(`Failed to parse project config: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    const validate = this.ajv.compile(this.schema);
-    const valid = validate(raw);
-    if (!valid) {
-      const fieldErrors = formatAjvErrors(validate);
+    validateProjectConfig ??= addFormats(new Ajv({ allErrors: true })).compile(projectSchema);
+    if (!validateProjectConfig(raw)) {
+      const fieldErrors = formatAjvErrors(validateProjectConfig);
       const summary = fieldErrors.map((e) => `${e.path}: ${e.message}`).join('; ');
       throw new Error(`Project config validation failed: ${summary}`);
     }

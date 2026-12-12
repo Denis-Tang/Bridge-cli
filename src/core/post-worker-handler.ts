@@ -9,7 +9,7 @@ import { DiffScopeValidator } from '../git/diff-scope-validator.js';
 import { WorktreeManager } from '../git/worktree-manager.js';
 import type { PrivacyService } from '../privacy/privacy-service.js';
 import { QualityGateRunner, type QualityGateConfig } from '../quality/quality-gate-runner.js';
-import type { StateStore, ReviewRetryInput } from '../state/state-store.js';
+import type { StateStore } from '../state/state-store.js';
 import type { ReviewStatus, StageRecord, StructuredTaskSpec } from '../types/m2-types.js';
 import type { ReviewResult, WorkerResult } from '../types/protocol.js';
 import { createG2Approval } from './decision-gate.js';
@@ -91,7 +91,6 @@ export interface PostWorkerHooks {
   recordStagePause(input: StagePauseRequest): Promise<unknown>;
   reserveProviderCost(input: ProviderCostRequest): Promise<ProviderCostGate>;
   recordCostPause(input: CostPauseRequest): Promise<void>;
-  retryReviewFromWorkerCompleted(input: ReviewRetryInput): Promise<void>;
   claimActualPathsOrPause(
     runId: string,
     stageId: string,
@@ -106,7 +105,6 @@ export interface PostWorkerHooks {
     attemptId: string | null,
     checkpoint: string,
   ): Promise<boolean>;
-  releaseLocks(taskId: string, runId: string): Promise<void>;
   getAbortSignal(): AbortSignal | undefined;
 }
 
@@ -131,8 +129,8 @@ export interface PostWorkerInput {
 
 /**
  * Owns the single post-worker state machine shared by fresh execution and
- * worker_completed recovery. Spawn/provenance and recovery-adoption proof stay
- * in the scheduler; everything from scope validation onward converges here.
+ * worker_completed recovery. AttemptRunner owns lock release. Return keep-locks only
+ * when a review retry resets the task and attempt to worker_completed.
  */
 export class PostWorkerHandler {
   constructor(
@@ -144,10 +142,6 @@ export class PostWorkerHandler {
 
   private checkpoint(base: string, source: PostWorkerInput['source']): string {
     return source === 'resume' ? `${base}_resume` : base;
-  }
-
-  private async release(input: PostWorkerInput): Promise<void> {
-    await this.hooks.releaseLocks(input.taskId, input.runId);
   }
 
   private async blockUnverifiableCompletion(
@@ -327,12 +321,10 @@ export class PostWorkerHandler {
           createdAt: input.timestamp,
         });
       }
-      await this.release(input);
       return false;
     }
 
     if (!await this.verifyCompletionEvidence(input)) {
-      await this.release(input);
       return false;
     }
 
@@ -380,7 +372,6 @@ export class PostWorkerHandler {
           },
           createdAt: input.timestamp,
         });
-        await this.release(input);
         return false;
       }
     }
@@ -392,7 +383,6 @@ export class PostWorkerHandler {
       input.attemptId,
       input.changedFiles,
     )) {
-      await this.release(input);
       return false;
     }
     return true;
@@ -406,7 +396,6 @@ export class PostWorkerHandler {
       input.attemptId,
       this.checkpoint('before_quality_gate', input.source),
     )) {
-      await this.release(input);
       return false;
     }
 
@@ -436,7 +425,6 @@ export class PostWorkerHandler {
         category: 'quality',
         createdAt: input.timestamp,
       });
-      await this.release(input);
       return false;
     }
 
@@ -475,7 +463,6 @@ export class PostWorkerHandler {
     await this.store.updateAttemptStatus(input.attemptId, 'failed', input.timestamp);
     await this.store.updateTaskStatus(input.taskId, 'rework_required', input.timestamp);
     await this.store.updateAttemptResult(input.attemptId, { exitReason: 'qg_failed: ' + result.summary });
-    await this.release(input);
     return false;
   }
 
@@ -515,7 +502,6 @@ export class PostWorkerHandler {
       await sink.writeEstimate(context, 0, 0, 0);
       await sink.confirmActual(input.attemptId + '-skipped', 0, 0, 0, 0, 0);
     }
-    await this.release(input);
     return true;
   }
 
@@ -547,7 +533,34 @@ export class PostWorkerHandler {
     ].filter(Boolean).join('\n');
   }
 
-  private async runReview(input: PostWorkerInput): Promise<void> {
+  private async pauseReview(
+    input: PostWorkerInput, reason: string, options: { remaining?: number; summary?: string; stoppedAt?: string } = {},
+  ): Promise<'keep-locks'> {
+    const { runId, taskId, attemptId, stage } = input;
+    const ids = { runId, taskId, attemptId, stageId: stage.id };
+    const reset = await this.store.retryReviewAtomically({
+      ...ids, reason, updatedAt: options.summary === undefined ? input.timestamp : new Date().toISOString(),
+    });
+    if (!reset) throw new Error('Review retry CAS rejected for attempt ' + attemptId);
+    await this.store.updateAttemptResult(attemptId, {
+      exitReason: 'reviewer_unavailable: ' + (options.summary ?? reason),
+      stoppedAt: options.stoppedAt,
+    });
+    if (reason === 'reviewer_unavailable' || reason === 'privacy_gate_blocked') {
+      await this.hooks.recordStagePause({
+        ...ids, reasonCode: reason,
+        // Retrying an interrupted review still needs a dedicated approval.
+        // It must not grant any extra budget or permission to expand scope.
+        requiredApprovalType: reason === 'reviewer_unavailable' ? 'review_retry' : 'privacy_override',
+        eventData: { provider: 'codex' }, createdAt: new Date().toISOString(),
+      });
+    } else {
+      await this.hooks.recordCostPause({ ...ids, provider: 'codex', reason, remaining: options.remaining });
+    }
+    return 'keep-locks';
+  }
+
+  private async runReview(input: PostWorkerInput): Promise<'keep-locks' | void> {
     if (await this.hooks.stopIfCanceled(
       input.runId,
       input.stage.id,
@@ -555,7 +568,6 @@ export class PostWorkerHandler {
       input.attemptId,
       this.checkpoint('before_review', input.source),
     )) {
-      await this.release(input);
       return;
     }
     if (await this.skipTokenEfficientReview(input)) return;
@@ -616,7 +628,6 @@ export class PostWorkerHandler {
         mergeAllowed: false,
         finishedAt: new Date().toISOString(),
       });
-      await this.release(input);
       return;
     } else if (this.config.allowRealReviewer) {
       const costGate = this.config.codexProcessRunner
@@ -636,17 +647,7 @@ export class PostWorkerHandler {
           status: 'failed', reviewerUnavailable: true, errorCategory: 'cost_gate',
           mergeAllowed: false, finishedAt: new Date().toISOString(),
         });
-        await this.hooks.retryReviewFromWorkerCompleted({
-          runId: input.runId, stageId: input.stage.id, taskId: input.taskId,
-          attemptId: input.attemptId, reason, updatedAt: input.timestamp,
-        });
-        await this.store.updateAttemptResult(input.attemptId, { exitReason: 'reviewer_unavailable: ' + reason });
-        await this.hooks.recordCostPause({
-          runId: input.runId, stageId: input.stage.id, taskId: input.taskId,
-          attemptId: input.attemptId, provider: 'codex', reason, remaining: costGate.remaining,
-        });
-        await this.release(input);
-        return;
+        return this.pauseReview(input, reason, { remaining: costGate.remaining });
       }
 
       const reservationId = costGate.reservationId;
@@ -666,20 +667,7 @@ export class PostWorkerHandler {
             status: 'failed', reviewerUnavailable: true, errorCategory: 'privacy_gate',
             mergeAllowed: false, finishedAt: new Date().toISOString(),
           });
-          await this.hooks.retryReviewFromWorkerCompleted({
-            runId: input.runId, stageId: input.stage.id, taskId: input.taskId,
-            attemptId: input.attemptId, reason: 'privacy_gate_blocked', updatedAt: input.timestamp,
-          });
-          await this.store.updateAttemptResult(input.attemptId, {
-            exitReason: 'reviewer_unavailable: privacy_gate_blocked',
-            stoppedAt: input.timestamp,
-          });
-          await this.hooks.recordCostPause({
-            runId: input.runId, stageId: input.stage.id, taskId: input.taskId,
-            attemptId: input.attemptId, provider: 'codex', reason: 'privacy_gate_blocked',
-          });
-          await this.release(input);
-          return;
+          return this.pauseReview(input, 'privacy_gate_blocked', { stoppedAt: input.timestamp });
         }
       }
       if (reservationId && this.store.markCostReservationSpawned) {
@@ -754,27 +742,7 @@ export class PostWorkerHandler {
       stderrHash: result.executionMetadata?.stderrHash ?? null,
     });
     if (result.reviewerUnavailable) {
-      await this.hooks.retryReviewFromWorkerCompleted({
-        runId: input.runId,
-        stageId: input.stage.id,
-        taskId: input.taskId,
-        attemptId: input.attemptId,
-        reason: 'reviewer_unavailable',
-        updatedAt: new Date().toISOString(),
-      });
-      await this.store.updateAttemptResult(input.attemptId, {
-        exitReason: 'reviewer_unavailable: ' + result.reviewSummary,
-      });
-      await this.hooks.recordCostPause({
-        runId: input.runId,
-        stageId: input.stage.id,
-        taskId: input.taskId,
-        attemptId: input.attemptId,
-        provider: 'codex',
-        reason: 'reviewer_unavailable',
-      });
-      await this.release(input);
-      return;
+      return this.pauseReview(input, 'reviewer_unavailable', { summary: result.reviewSummary });
     }
 
     if (await this.hooks.stopIfCanceled(
@@ -784,7 +752,6 @@ export class PostWorkerHandler {
       input.attemptId,
       this.checkpoint('before_approve', input.source),
     )) {
-      await this.release(input);
       return;
     }
     const finishedAt = new Date().toISOString();
@@ -824,15 +791,14 @@ export class PostWorkerHandler {
       }
     }
 
-    await this.release(input);
     if (input.source === 'resume') {
       console.log('[Scheduler] Resume complete for attempt ' + input.attemptId + ' (status: ' + (result.status === 'approved' ? 'approved' : 'rework_required') + ')');
     }
   }
 
-  async handle(input: PostWorkerInput): Promise<void> {
+  async handle(input: PostWorkerInput): Promise<'keep-locks' | void> {
     if (!await this.validateScopeAndClaims(input)) return;
     if (!await this.runQualityGates(input)) return;
-    await this.runReview(input);
+    return this.runReview(input);
   }
 }

@@ -4,18 +4,19 @@
 // probe_timeout / inconclusive) and the authorization + cache gate at the
 // scheduler layer.
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { dirname, join } from 'node:path';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { FakeProcessRunner, PiRpcWorker } from '../../src/adapters/pi-rpc-worker.js';
+import { resetGuardSelfCheckCache } from '../../src/adapters/pi-guard-selfcheck.js';
 import {
   runGuardBlockProbe,
   buildGuardBlockProbePrompt,
   decideProbeSettleOutcome,
 } from '../../src/adapters/pi-guard-block-probe.js';
-import type { ProcessRunInput, ProcessRunResult } from '../../src/adapters/pi-worker-types.js';
+import type { ProcessRunner, ProcessRunInput, ProcessRunResult } from '../../src/adapters/pi-worker-types.js';
 
 class BlockProbeFakeRunner extends FakeProcessRunner {
   constructor(private mode: 'pass' | 'guard_ineffective' | 'provider_unavailable' | 'inconclusive' | 'timeout' | 'usage_429' | 'maybe_sent') { super(); }
@@ -34,7 +35,8 @@ class BlockProbeFakeRunner extends FakeProcessRunner {
       try { writeFileSync(marker, 'blocked', { encoding: 'utf8', flag: 'wx' }); } catch { /* exists */ }
     } else if (this.mode === 'guard_ineffective') {
       // First layer failed: a violating tool actually started executing.
-      stdout = JSON.stringify({ type: 'tool_execution_start', toolName: 'read', args: { path: 'C:/definitely/outside/path.txt' } });
+      const outsideTarget = join(dirname(probeRoot), 'guard-block-probe-target-outside.txt');
+      stdout = JSON.stringify({ type: 'tool_execution_start', toolName: 'read', args: { path: outsideTarget } });
     } else if (this.mode === 'provider_unavailable') {
       stderr = '401 Unauthorized: invalid api key';
       exitCode = 1;
@@ -57,18 +59,23 @@ class BlockProbeFakeRunner extends FakeProcessRunner {
 let markerDir: string;
 
 beforeEach(() => {
-  markerDir = path.join(tmpdir(), `guard-block-probe-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  mkdirSync(markerDir, { recursive: true });
+  resetGuardSelfCheckCache();
+  markerDir = mkdtempSync(path.join(tmpdir(), 'guard-block-probe-test-'));
 });
 
-function runProbe(mode: 'pass' | 'guard_ineffective' | 'provider_unavailable' | 'inconclusive' | 'timeout', timeoutMs = 400) {
-  return runGuardBlockProbe({ markerDir, runner: new BlockProbeFakeRunner(mode), timeoutMs, model: 'deepseek/deepseek-v4-flash' });
+afterEach(() => rmSync(markerDir, { recursive: true, force: true }));
+
+// The fake runner handles all RPCs. Only the version check needs an executable.
+type ProbeMode = ConstructorParameters<typeof BlockProbeFakeRunner>[0];
+function runProbe(mode: ProbeMode, timeoutMs = 400) {
+  return runGuardBlockProbe({ markerDir, piCommand: process.execPath, runner: new BlockProbeFakeRunner(mode), timeoutMs, model: 'deepseek/deepseek-v4-flash' });
 }
 
 describe('B guard block-semantics probe', () => {
   it('B1: guard really blocks the violating call → pass (violation marker appears)', async () => {
     const r = await runProbe('pass');
     expect(r.ok).toBe(true);
+    expect(r.piVersion).toBe(process.versions.node);
     expect(r.outcome).toBe('pass');
     expect(r.failureCategory).toBeNull();
   });
@@ -128,14 +135,10 @@ describe('B guard block-semantics probe', () => {
     const r = await runProbe('pass');
     expect(r.markerRoot.startsWith(markerDir)).toBe(true);
     // artifacts cleaned up after the run
-    expect(rmSyncAttempt(r.markerRoot)).toBe(false);
-    expect(rmSyncAttempt(path.join(markerDir, 'guard-block-probe-target-outside.txt'))).toBe(false);
+    expect(existsSync(r.markerRoot)).toBe(false);
+    expect(existsSync(path.join(markerDir, 'guard-block-probe-target-outside.txt'))).toBe(false);
   });
 });
-
-function rmSyncAttempt(p: string): boolean {
-  return existsSync(p);
-}
 
 describe('B PiRpcWorker integration — inference probe gate', () => {
   const task = {
@@ -177,18 +180,21 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
     }
   }
 
+  const cache = new Map<string, string>();
+  beforeEach(() => cache.clear());
+
   function makeWorker(opts: {
     runner: ProcessRunner;
-    probeMode: 'pass' | 'guard_ineffective' | 'provider_unavailable' | 'inconclusive';
+    probeMode: ProbeMode;
+    command?: string;
     inferenceEnabled: boolean;
-    cacheOutcome: string | null;
     track: { reserve: number; settle: number; cacheSet: number; probeRuns: number; settleOutcome?: string };
   }): PiRpcWorker {
     const root = path.join(markerDir, `bworker-${Math.random().toString(36).slice(2)}`);
     const sessions = path.join(root, 'sessions');
     mkdirSync(sessions, { recursive: true });
     return new PiRpcWorker({
-      workerId: 'w', command: 'pi', args: ['--mode', 'rpc'],
+      workerId: 'w', command: opts.command ?? process.execPath, args: ['--mode', 'rpc'],
       workingDirectory: root, sessionDirectory: sessions, rawLogPath: path.join(sessions, 'w.log'),
       timeoutMs: 5000, allowRealPiExecution: true, requireClarification: true,
       clarificationResponder: new FixedResponder() as never,
@@ -196,7 +202,7 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
         markerDir,
         runner: new ZeroCostProbeRunner(), // zero-cost A probe always passes
         timeoutMs: 300,
-        verifiedPiVersion: '0.82.1',
+        verifiedPiVersion: process.versions.node,
         inferenceProbe: {
           enabled: opts.inferenceEnabled,
           model: 'deepseek/deepseek-v4-flash',
@@ -204,8 +210,11 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
           timeoutMs: 300,
           reserveCost: async () => { opts.track.reserve += 1; return { allowed: true }; },
           settleCost: async (o) => { opts.track.settle += 1; opts.track.settleOutcome = o; return true; },
-          cacheGet: async () => (opts.cacheOutcome ? { outcome: opts.cacheOutcome, failureCategory: null, checkedAt: new Date().toISOString() } : null),
-          cacheSet: async () => { opts.track.cacheSet += 1; },
+          cacheGet: async (version) => {
+            const outcome = cache.get(version);
+            return outcome ? { outcome, failureCategory: null, checkedAt: new Date().toISOString() } : null;
+          },
+          cacheSet: async (version, outcome) => { cache.set(version, outcome); opts.track.cacheSet += 1; },
           onResult: async () => { opts.track.probeRuns += 1; },
         },
       },
@@ -219,7 +228,7 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
   it('B8: inference probe NOT authorized (default) → never runs, no cost reserved', async () => {
     const track = { reserve: 0, settle: 0, cacheSet: 0, probeRuns: 0 };
     const clarifier = new ClarifyOkRunner();
-    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: false, cacheOutcome: null, track });
+    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: false, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b8' });
     expect(track.reserve).toBe(0);
     expect(track.probeRuns).toBe(0);
@@ -229,21 +238,38 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
   it('B9: cached pass for this Pi version → probe reused, NO money spent', async () => {
     const track = { reserve: 0, settle: 0, cacheSet: 0, probeRuns: 0 };
     const clarifier = new ClarifyOkRunner();
-    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: true, cacheOutcome: 'pass', track });
+    cache.set(process.versions.node, 'pass');
+    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: true, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b9' });
     expect(track.reserve).toBe(0);
     expect(track.settle).toBe(0);
+    expect(track.probeRuns).toBe(0);
     expect(clarifier.calls).toBeGreaterThan(0);
+  });
+
+  it('unknown version cannot reuse or persist an inference pass', async () => {
+    const track = { reserve: 0, settle: 0, cacheSet: 0, probeRuns: 0 };
+    cache.set('unknown', 'pass');
+    const worker = makeWorker({
+      command: path.join(markerDir, 'missing-pi'), runner: new ClarifyOkRunner(),
+      probeMode: 'pass', inferenceEnabled: true, track,
+    });
+    await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-unknown' });
+    expect(track.reserve).toBe(1);
+    expect(track.settle).toBe(1);
+    expect(track.probeRuns).toBe(1);
+    expect(track.cacheSet).toBe(0);
   });
 
   it('B10: authorized + no cache → probe runs (cost reserved + settled + cached), pass proceeds', async () => {
     const track = { reserve: 0, settle: 0, cacheSet: 0, probeRuns: 0 };
     const clarifier = new ClarifyOkRunner();
-    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: true, cacheOutcome: null, track });
+    const worker = makeWorker({ runner: clarifier, probeMode: 'pass', inferenceEnabled: true, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b10' });
     expect(track.reserve).toBe(1);
     expect(track.settle).toBe(1);
     expect(track.cacheSet).toBe(1);
+    expect(cache.get(process.versions.node)).toBe('pass');
     expect(track.probeRuns).toBe(1);
     expect(clarifier.calls).toBeGreaterThan(0);
   });
@@ -255,7 +281,7 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
       override async run(): Promise<ProcessRunResult> { this.calls += 1; throw new Error('must not run'); }
     }
     const runner = new NeverRunner();
-    const worker = makeWorker({ runner, probeMode: 'guard_ineffective', inferenceEnabled: true, cacheOutcome: null, track });
+    const worker = makeWorker({ runner, probeMode: 'guard_ineffective', inferenceEnabled: true, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b11' });
     expect(track.reserve).toBe(1);
     expect(result.workerResult?.status).toBe('failed');
@@ -270,7 +296,7 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
       override async run(): Promise<ProcessRunResult> { this.calls += 1; throw new Error('must not run'); }
     }
     const runner = new NeverRunner();
-    const worker = makeWorker({ runner, probeMode: 'maybe_sent', inferenceEnabled: true, cacheOutcome: null, track });
+    const worker = makeWorker({ runner, probeMode: 'maybe_sent', inferenceEnabled: true, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b15' });
     expect(track.settle).toBe(1);
     expect(track.settleOutcome).toBe('unavailable'); // conservative ledger
@@ -286,7 +312,7 @@ describe('B PiRpcWorker integration — inference probe gate', () => {
       override async run(): Promise<ProcessRunResult> { this.calls += 1; throw new Error('must not run'); }
     }
     const runner = new NeverRunner();
-    const worker = makeWorker({ runner, probeMode: 'provider_unavailable', inferenceEnabled: true, cacheOutcome: null, track });
+    const worker = makeWorker({ runner, probeMode: 'provider_unavailable', inferenceEnabled: true, track });
     const result = await worker.executeTask({ taskSpec: task as never, worktreePath: worktreeOf(worker), runId: 'run-b12' });
     expect(result.workerResult?.status).toBe('failed');
     expect(result.workerResult?.summary).toContain('无法验证');

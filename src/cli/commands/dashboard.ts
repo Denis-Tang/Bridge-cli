@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { Command } from 'commander';
 import { createDashboardServer } from '../../core/dashboard-server.js';
-import { WindowsResourceSampler } from '../../core/resource-sampler.js';
+import { createPlatformSampler } from '../../core/resource-sampler.js';
 import { readSqliteConfigFromEnv } from '../../state/sqlite-config.js';
 import { SqliteStateStore } from '../../state/sqlite-store.js';
 
@@ -30,7 +30,7 @@ export const dashboardCommand = new Command('dashboard')
     const store = SqliteStateStore.openReadonly(config.path);
     const server = createDashboardServer({
       store,
-      sampler: new WindowsResourceSampler(),
+      sampler: createPlatformSampler(),
       userMaxParallel: options.maxParallelTasks,
       runId: options.runId || null,
       dbPath: config.path,

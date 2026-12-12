@@ -79,6 +79,42 @@ describe('SQLite state transition CAS and audited exceptions', () => {
     expect(await store.listEvents('r', 'review_retry_scheduled')).toHaveLength(1);
   });
 
+  it('rolls back an attempt change when the paired task update affects no rows', async () => {
+    await seedRunTask('reviewing');
+    await store.createAttempt({ id: 'a', taskId: 't', stageId: 's', attemptNumber: 1, status: 'reviewing' });
+    const db = store.getDatabase();
+    db.exec(`CREATE TEMP TRIGGER reject_retry BEFORE UPDATE OF status ON tasks
+      BEGIN SELECT RAISE(IGNORE); END`);
+    const input = {
+      runId: 'r', stageId: 's', taskId: 't', attemptId: 'a', reason: 'retry', updatedAt: new Date().toISOString(),
+    };
+    expect(await store.retryReviewAtomically(input)).toBe(false);
+    expect((await store.getAttempt('a'))?.status).toBe('reviewing');
+    expect((await store.getTask('t'))?.status).toBe('reviewing');
+    expect(await store.listEvents('r', 'review_retry_scheduled')).toHaveLength(0);
+    db.exec('DROP TRIGGER reject_retry');
+    expect(await store.retryReviewAtomically(input)).toBe(true);
+  });
+
+  it('keeps cost settlement and its audit event on one connection and rolls back on error', async () => {
+    await seedRunTask();
+    const db = store.getDatabase();
+    await store.reserveCost({
+      id: 'charge', runId: 'r', callType: 'pi_worker', callId: 'worker',
+      currency: 'CNY', budgetLimit: 20, reservedCost: 5, pricingVersion: 'test-v1',
+    });
+    // A temporary trigger is visible only on this store's connection.
+    db.exec(`CREATE TEMP TRIGGER reject_audit BEFORE INSERT ON events
+      WHEN NEW.event_type = 'cost_reservation_settled'
+      BEGIN SELECT RAISE(ABORT, 'audit rejected'); END`);
+    await expect(store.settleCostReservation('charge', 3)).rejects.toThrow('audit rejected');
+    expect(await store.listCostReservations('r')).toMatchObject([{ status: 'reserved', actualCost: null }]);
+    expect(await store.listEvents('r', 'cost_reservation_settled')).toHaveLength(0);
+    db.exec('DROP TRIGGER reject_audit');
+    expect(await store.settleCostReservation('charge', 3)).toBe(true);
+    expect(await store.listEvents('r', 'cost_reservation_settled')).toHaveLength(1);
+  });
+
   it('allows completed-to-failed only through the audited convergence transaction', async () => {
     const now = new Date().toISOString();
     await store.createRun({ id: 'done', projectId: 'p', projectRoot: dir, requestText: 'x', status: 'completed', createdAt: now, updatedAt: now });
